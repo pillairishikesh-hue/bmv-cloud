@@ -81,11 +81,12 @@
 <!-- POPUPS + MODAL -->
 <div id="toasts" class="fixed top-16 right-4 z-50 space-y-2 w-[340px] max-w-[calc(100vw-2rem)]"></div>
 <div id="modal" class="fixed inset-0 z-50 bg-black/60 hidden items-center justify-center p-4">
-  <div class="card w-full max-w-lg p-5 max-h-[90vh] overflow-y-auto">
+  <div id="modal-card" class="card w-full max-w-lg p-5 max-h-[90vh] overflow-y-auto">
     <div class="flex justify-between items-center mb-4"><h3 id="modal-title" class="font-bold"></h3><button onclick="closeModal()" class="text-slate-400 hover:text-white"><i data-lucide="x" class="w-5 h-5"></i></button></div>
     <div id="modal-body"></div>
   </div>
 </div>
+
 
 <script>
 {
@@ -97,11 +98,16 @@ const STATUS = {
   accepted: ['Valuer en route', 'text-cyan-300 border-cyan-500/30 bg-cyan-500/10'],
   arrived: ['Arrived · confirm check-in', 'text-purple-300 border-purple-500/30 bg-purple-500/10'],
   in_progress: ['Valuation in progress', 'text-yellow-300 border-yellow-500/30 bg-yellow-500/10'],
+  valued: ['Valued · close case', 'text-orange-300 border-orange-500/30 bg-orange-500/10'],
+  closed_disbursed: ['Closed · disbursed', 'text-emerald-300 border-emerald-500/30 bg-emerald-500/10'],
+  closed_not_interested: ['Closed · not interested', 'text-slate-300 border-slate-500/40 bg-slate-500/10'],
   completed: ['Valuation completed', 'text-emerald-300 border-emerald-500/30 bg-emerald-500/10'],
   rejected: ['Declined by valuer', 'text-red-300 border-red-500/30 bg-red-500/10']
 };
-const EVENT_ICON = { requested: ['bell-ring', 'text-amber-300'], sent: ['send', 'text-blue-300'], accepted: ['check-circle', 'text-emerald-300'], rejected: ['x-circle', 'text-red-300'], completed: ['badge-check', 'text-emerald-300'], rated: ['star', 'text-amber-300'], arrived: ['scan-face', 'text-purple-300'], face_failed: ['shield-alert', 'text-red-300'], started: ['play-circle', 'text-yellow-300'] };
+const EVENT_ICON = { requested: ['bell-ring', 'text-amber-300'], sent: ['send', 'text-blue-300'], accepted: ['check-circle', 'text-emerald-300'], rejected: ['x-circle', 'text-red-300'], completed: ['badge-check', 'text-emerald-300'], rated: ['star', 'text-amber-300'], arrived: ['scan-face', 'text-purple-300'], face_failed: ['shield-alert', 'text-red-300'], started: ['play-circle', 'text-yellow-300'], closed: ['circle-check-big', 'text-emerald-300'], approval: ['user-check', 'text-amber-300'], approved: ['user-check', 'text-emerald-300'], disengaged: ['user-x', 'text-red-300'] };
 const ACTIVE = ['requested', 'accepted', 'arrived', 'in_progress'];
+const CLOSED = ['closed_disbursed', 'closed_not_interested'];
+const KYC_TYPES = ['Aadhaar', 'PAN', 'Voter ID', 'Driving licence', 'Passport'];
 
 let session = null, token = null, currentTab = null, lastEventAt = null, pollTimer = null, loginRole = 'glo';
 const cache = {};
@@ -140,8 +146,9 @@ function beep() {
   try { const c = new (window.AudioContext || window.webkitAudioContext)(), o = c.createOscillator(), g = c.createGain(); o.frequency.value = 880; g.gain.value = 0.05; o.connect(g); g.connect(c.destination); o.start(); o.stop(c.currentTime + 0.15); } catch (e) {}
 }
 let pendingRefresh = false;
-window.closeModal = () => { $('modal').classList.add('hidden'); $('modal').classList.remove('flex'); if (pendingRefresh) { pendingRefresh = false; setTimeout(refresh, 50); } };
-function openModal(title, html, onSubmit) {
+window.closeModal = () => { $('modal').classList.add('hidden'); $('modal').classList.remove('flex'); if (pendingRefresh) { pendingRefresh = false; setTimeout(() => refresh({ auto: true }), 50); } };
+function openModal(title, html, onSubmit, wide = false) {
+  $('modal-card').classList.toggle('max-w-3xl', wide); $('modal-card').classList.toggle('max-w-lg', !wide);
   $('modal-title').textContent = title;
   $('modal-body').innerHTML = html;
   $('modal').classList.remove('hidden'); $('modal').classList.add('flex');
@@ -152,7 +159,7 @@ function openModal(title, html, onSubmit) {
     const btn = form.querySelector('button[type=submit]'); btn.disabled = true;
     try { await onSubmit(new FormData(form)); closeModal(); } catch (err) { const p = form.querySelector('.form-err'); p.textContent = err.message; p.classList.remove('hidden'); btn.disabled = false; }
   };
-  const first = $('modal-body').querySelector('input, textarea'); if (first) first.focus();
+  const first = $('modal-body').querySelector('input:not([type=radio]):not([type=checkbox]):not([type=file]), textarea'); if (first) first.focus();
 }
 
 // ---------- maps ----------
@@ -254,6 +261,80 @@ function captureFace(title, intro) {
   });
 }
 
+
+// ---------- files, addresses, spreadsheets, CSV ----------
+function readFile(file, label, maxMB = 2) {
+  return new Promise((resolve, reject) => {
+    if (!file) return resolve(undefined);
+    if (!/^(image\/(png|jpe?g|webp)|application\/pdf)$/.test(file.type)) return reject(new Error(`${label} must be a PDF or an image.`));
+    if (file.size > maxMB * 1024 * 1024) return reject(new Error(`${label} is larger than ${maxMB} MB.`));
+    const r = new FileReader(); r.onload = () => resolve(r.result); r.onerror = () => reject(new Error(`Could not read ${label}.`)); r.readAsDataURL(file);
+  });
+}
+// Address to coordinates with OpenStreetMap search (free, light use)
+async function geocode(q) {
+  const res = await fetch('https://nominatim.openstreetmap.org/search?format=json&limit=1&countrycodes=in&q=' + encodeURIComponent(q), { headers: { 'Accept-Language': 'en' } });
+  const j = await res.json();
+  if (!j.length) throw new Error('Address not found. Add the area and city, or enter latitude and longitude.');
+  return { lat: Math.round(Number(j[0].lat) * 1e5) / 1e5, lng: Math.round(Number(j[0].lon) * 1e5) / 1e5, label: j[0].display_name };
+}
+window.locateInto = async (form) => {
+  const f = typeof form === 'string' ? $(form) : form;
+  const q = f.querySelector('[name=address],[name=baseAddress]').value.trim();
+  const out = f.querySelector('.geo-out');
+  if (!q) { out.textContent = 'Type an address first.'; return; }
+  out.textContent = 'Looking up the address…';
+  try { const g = await geocode(q); f.querySelector('[name=lat]').value = g.lat; f.querySelector('[name=lng]').value = g.lng; out.textContent = `Found: ${g.label}`; }
+  catch (e) { out.textContent = e.message; }
+};
+let xlsxReady = null;
+function loadXlsx() {
+  if (xlsxReady) return xlsxReady;
+  xlsxReady = new Promise((resolve, reject) => { const s = document.createElement('script'); s.src = 'https://cdn.jsdelivr.net/npm/xlsx@0.18.5/dist/xlsx.full.min.js'; s.onload = resolve; s.onerror = () => { xlsxReady = null; reject(new Error('Could not load the spreadsheet reader.')); }; document.head.appendChild(s); });
+  return xlsxReady;
+}
+const csvCell = v => { const s = v == null ? '' : String(v); return /[",\n]/.test(s) ? '"' + s.replace(/"/g, '""') + '"' : s; };
+function downloadCsv(name, header, rows) {
+  const text = [header, ...rows].map(r => r.map(csvCell).join(',')).join('\n');
+  const a = document.createElement('a'); a.href = URL.createObjectURL(new Blob(['﻿' + text], { type: 'text/csv' })); a.download = name; document.body.appendChild(a); a.click(); setTimeout(() => { URL.revokeObjectURL(a.href); a.remove(); }, 500);
+}
+let currentExport = null;
+window.exportCurrent = () => { if (currentExport) downloadCsv(currentExport.name, currentExport.header, currentExport.rows); };
+const fmtDate = d => d ? new Date(d).toLocaleString('en-IN', { day: '2-digit', month: 'short', year: 'numeric', hour: '2-digit', minute: '2-digit' }) : '';
+const mins = ms => ms == null || isNaN(ms) ? '—' : ms < 3600000 ? Math.round(ms / 60000) + ' min' : (ms / 3600000).toFixed(1) + ' h';
+const avgMs = (list, a, b) => { const xs = list.filter(x => x[a] && x[b]).map(x => new Date(x[b]) - new Date(x[a])); return xs.length ? xs.reduce((s, x) => s + x, 0) / xs.length : null; };
+const BOOKING_CSV_HEADER = ['Reference ID', 'LAN', 'Booking ID', 'Bank', 'Branch', 'GLO', 'Valuer', 'Agency', 'Status', 'Requested', 'Arrived', 'Valuation started', 'Valued', 'Closed', 'Items', 'Gross g', 'Stone g', 'Net g', 'Karat', 'Valuation', 'Loan amount', 'Fee', 'Rating'];
+const bookingCsvRow = b => [b.refId, b.lan, b.bookingId, b.bankName, branchName(b.branchCode), b.gloName || b.gloId, valuerName(b.valuerSysId), agencyName(b.agencyId), STATUS[b.status] ? STATUS[b.status][0] : b.status, fmtDate(b.requestedAt), fmtDate(b.arrivedAt), fmtDate(b.startedAt), fmtDate(b.valuedAt || b.completedAt), fmtDate(b.closedAt), b.itemCount, b.grossWeightG, b.stoneWeightG, b.netWeightG, b.karat, b.valuationAmount, b.loanAmount, b.fee, b.rating];
+window.openDoc = async (kind, id, field, label) => {
+  try {
+    const { dataUrl } = await api(`/docs/${kind}/${encodeURIComponent(id)}/${field}`);
+    const blob = await (await fetch(dataUrl)).blob(); const url = URL.createObjectURL(blob);
+    openModal(label, blob.type === 'application/pdf' ? `<iframe src="${url}" class="w-full h-[70vh] rounded-lg bg-white"></iframe><a href="${url}" target="_blank" class="btn bg-slate-800 mt-3 inline-block">Open in a new tab</a>` : `<img src="${url}" class="w-full rounded-lg">`, null, true);
+  } catch (e) { toast('Could not open document', e.message, 'rejected'); }
+};
+function describePayout(p) {
+  if (!p) return 'Not set';
+  const ni = `${inr(p.notInterestedPerCase || 0)} if not interested`;
+  if (p.mode === 'percent') return `${p.percent || 0}% of loan amount, ${ni}`;
+  if (p.mode === 'slab') return `Slabs: ${(p.slabs || []).map(s => `up to ${inr(s.upTo)}: ${inr(s.amount)}`).join('; ')}. ${ni}`;
+  return `${inr(p.disbursedPerCase || 0)} per disbursed case, ${ni}`;
+}
+function payoutFields(p = {}, prefix = 'payout') {
+  const slabs = (p.slabs || []).map(s => `${s.upTo},${s.amount}`).join('\n');
+  return `<div class="space-y-2 border border-slate-800 rounded-lg p-3" data-payout="${prefix}">
+    <div class="text-[11px] font-semibold text-slate-300">Payout grid</div>
+    <div><label class="lbl">How fees are worked out</label><select name="${prefix}.mode" class="inp" onchange="this.closest('[data-payout]').querySelectorAll('[data-mode]').forEach(e => e.classList.toggle('hidden', e.dataset.mode !== this.value))">
+      <option value="per_case" ${p.mode === 'per_case' || !p.mode ? 'selected' : ''}>Fixed fee per disbursed case</option><option value="percent" ${p.mode === 'percent' ? 'selected' : ''}>% of disbursed loan amount</option><option value="slab" ${p.mode === 'slab' ? 'selected' : ''}>Slabs by loan amount</option></select></div>
+    <div data-mode="per_case" class="${p.mode && p.mode !== 'per_case' ? 'hidden' : ''}"><label class="lbl">Fee per disbursed case (₹)</label><input name="${prefix}.disbursedPerCase" data-keep type="number" min="0" class="inp" value="${esc(p.disbursedPerCase ?? '')}" placeholder="e.g. 400"></div>
+    <div data-mode="percent" class="${p.mode === 'percent' ? '' : 'hidden'}"><label class="lbl">% of loan amount</label><input name="${prefix}.percent" data-keep type="number" min="0" step="0.01" class="inp" value="${esc(p.percent ?? '')}" placeholder="e.g. 0.1"></div>
+    <div data-mode="slab" class="${p.mode === 'slab' ? '' : 'hidden'}"><label class="lbl">Slabs, one per line: loan amount up to, fee</label><textarea name="${prefix}.slabs" data-keep rows="3" class="inp font-mono" placeholder="100000,250&#10;500000,450&#10;10000000,750">${esc(slabs)}</textarea></div>
+    <div><label class="lbl">Fee when the customer is not interested (₹)</label><input name="${prefix}.notInterestedPerCase" data-keep type="number" min="0" class="inp" value="${esc(p.notInterestedPerCase ?? '')}" placeholder="e.g. 150"></div></div>`;
+}
+function readPayout(fd, prefix = 'payout') {
+  const slabs = String(fd.get(prefix + '.slabs') || '').split('\n').map(l => l.split(',').map(s => s.trim())).filter(x => x[0]).map(([upTo, amount]) => ({ upTo: Number(upTo), amount: Number(amount) }));
+  return { mode: fd.get(prefix + '.mode'), disbursedPerCase: fd.get(prefix + '.disbursedPerCase'), percent: fd.get(prefix + '.percent'), notInterestedPerCase: fd.get(prefix + '.notInterestedPerCase'), slabs };
+}
+
 // ---------- login ----------
 function renderRolePicker() {
   $('role-picker').innerHTML = Object.entries(ROLES).map(([r, [label]]) => `<button type="button" data-role="${r}" class="btn ${r === loginRole ? 'tab-on' : 'text-slate-400 hover:text-white'}">${label}</button>`).join('');
@@ -284,9 +365,10 @@ $('ratings-btn').onclick = () => showRatings();
 const TABS = {
   glo: [['book', 'Book a valuer', 'map-pin'], ['bookings', 'My bookings', 'list']],
   valuer: [['requests', 'My requests', 'bell'], ['history', 'History', 'history']],
-  agency: [['team', 'My valuers', 'users'], ['bookings', 'Bookings', 'list']],
-  ho: [['overview', 'Overview', 'layout-dashboard'], ['bookings', 'All bookings', 'list'], ['compliance', 'Risk & compliance', 'sliders'], ['onboarding', 'Onboarding', 'user-plus']]
+  agency: [['team', 'My valuers', 'users'], ['bookings', 'Bookings', 'list'], ['billing', 'Billing', 'receipt']],
+  ho: [['overview', 'Overview', 'layout-dashboard'], ['bookings', 'All bookings', 'list'], ['compliance', 'Risk & compliance', 'sliders'], ['billing', 'Billing', 'receipt'], ['onboarding', 'Onboarding', 'user-plus']]
 };
+const NO_AUTO_REFRESH = new Set(['onboarding', 'team']); // forms live here; don't wipe them when a popup arrives
 function startApp() {
   $('login-screen').classList.add('hidden'); $('app').classList.remove('hidden');
   $('role-badge').className = 'pill ' + ROLE_STYLE[session.role];
@@ -306,17 +388,24 @@ async function showTab(tab) {
   await refresh();
 }
 async function loadDirectory() {
-  const [branches, agencies, valuers, glos] = await Promise.all([api('/branches'), api('/agencies'), api('/valuers'), session.role === 'valuer' ? [] : api('/glos')]);
-  Object.assign(cache, { branches, agencies, valuers, glos });
+  const [branches, agencies, valuers, glos, settings] = await Promise.all([api('/branches'), api('/agencies'), api('/valuers'), session.role === 'valuer' ? [] : api('/glos'), api('/settings')]);
+  Object.assign(cache, { branches, agencies, valuers, glos, settings });
 }
-async function refresh() {
+async function refresh(opts = {}) {
   if (!session) return;
+  if (opts.auto && NO_AUTO_REFRESH.has(currentTab)) return;
   try {
-    await loadDirectory();
-    const views = { glo: { book: viewBook, bookings: viewGloBookings }, valuer: { requests: viewValuerRequests, history: viewValuerHistory }, agency: { team: viewAgencyTeam, bookings: viewAgencyBookings }, ho: { overview: viewHoOverview, bookings: viewHoBookings, compliance: viewCompliance, onboarding: viewOnboarding } };
     const active = document.activeElement;
-    if (active && $('view').contains(active) && /INPUT|SELECT|TEXTAREA/.test(active.tagName) && active.dataset.keep !== undefined) return; // don't wipe a form being typed in
-    cleanupMaps();
+    if (opts.auto && active && $('view').contains(active) && /INPUT|SELECT|TEXTAREA/.test(active.tagName) && active.dataset.keep !== undefined) return; // don't wipe a form being typed in
+    await loadDirectory();
+    const views = {
+      glo: { book: viewBook, bookings: viewGloBookings },
+      valuer: { requests: viewValuerRequests, history: viewValuerHistory },
+      agency: { team: viewAgencyTeam, bookings: viewAgencyBookings, billing: viewBilling },
+      ho: { overview: viewHoOverview, bookings: viewHoBookings, compliance: viewCompliance, billing: viewBilling, onboarding: viewOnboarding }
+    };
+    cleanupMaps(); currentExport = null;
+    if (session.role === 'valuer') { const me = await api('/valuers/me'); if (!me.hasFace || !me.ekyc || me.ekyc.status === 'none') { viewValuerSetup(me); icons(); return; } }
     await views[session.role][currentTab]();
     icons();
   } catch (err) { $('view').innerHTML = `<div class="card p-6 text-sm text-red-300">${esc(err.message)}</div>`; }
@@ -329,7 +418,7 @@ async function poll() {
       events.forEach(ev => toast(ev.title, ev.message, ev.type));
       lastEventAt = events[events.length - 1].createdAt;
       beep();
-      if (!$('modal').classList.contains('flex')) refresh();
+      if (!$('modal').classList.contains('flex')) refresh({ auto: true });
       else pendingRefresh = true;
     }
   } catch (e) {}
@@ -337,22 +426,26 @@ async function poll() {
 
 // ---------- shared pieces ----------
 function bookingRows(list, cols, actions) {
-  if (!list.length) return `<tr><td colspan="${cols.length + (actions ? 1 : 0)}" class="text-center text-slate-500 italic py-8">No bookings yet.</td></tr>`;
-  return list.map(b => `<tr class="border-t border-slate-800 hover:bg-slate-800/30">${cols.map(c => `<td>${c(b)}</td>`).join('')}${actions ? `<td class="text-right">${actions(b)}</td>` : ''}</tr>`).join('');
+  if (!list.length) return `<tr><td colspan="${cols.length + (actions ? 1 : 0)}" class="text-center text-slate-500 italic py-8">No bookings in this period.</td></tr>`;
+  return list.map(b => `<tr class="border-t border-slate-800 hover:bg-slate-800/30">${cols.map(c => `<td>${c(b)}</td>`).join('')}${actions ? `<td class="text-right whitespace-nowrap">${actions(b)}</td>` : ''}</tr>`).join('');
 }
 function table(headers, rows) {
   return `<div class="overflow-x-auto"><table class="w-full text-left text-xs"><thead><tr class="text-[10px] uppercase tracking-wider text-slate-400">${headers.map(h => `<th>${h}</th>`).join('')}</tr></thead><tbody>${rows}</tbody></table></div>`;
 }
 const C = {
-  id: b => `<span class="font-mono text-slate-300">${esc(b.bookingId)}</span><div class="text-[10px] text-slate-500">${time(b.requestedAt)}</div>`,
+  id: b => `<span class="font-mono text-slate-300">${esc(b.bookingId)}</span><div class="text-[10px] text-slate-500">${time(b.requestedAt)}</div>${b.repeatOf ? `<div class="text-[10px] text-amber-300">Repeat of ${esc(b.repeatOf)}</div>` : ''}`,
   lan: b => `<span class="font-mono">${esc(b.lan || '—')}</span><div class="text-[10px] font-mono text-slate-500">${esc(b.refId || '')}</div>`,
   branch: b => esc(branchName(b.branchCode)),
+  glo: b => `${esc(b.gloName || b.gloId)}<div class="text-[10px] font-mono text-slate-500">${esc(b.gloId)}</div>`,
   valuer: b => `${esc(valuerName(b.valuerSysId))}<div class="text-[10px] text-slate-500">${esc(agencyName(b.agencyId))}</div>`,
-  goods: b => b.netWeightG != null ? `${esc(b.itemCount)} item${b.itemCount === 1 ? '' : 's'} · <span class="font-semibold">${esc(b.netWeightG)} g net</span><div class="text-[10px] text-slate-500">Gross ${esc(b.grossWeightG)} g · Stone ${esc(b.stoneWeightG)} g</div>` : '—',
+  goods: b => b.netWeightG != null ? `${esc(b.itemCount)} item${b.itemCount === 1 ? '' : 's'} · <span class="font-semibold">${esc(b.netWeightG)} g net</span>${b.karat ? ` · ${esc(b.karat)}K` : ''}<div class="text-[10px] text-slate-500">Gross ${esc(b.grossWeightG)} g · Stone ${esc(b.stoneWeightG)} g</div>` : '—',
   status: b => pill(b.status) + (b.status === 'accepted' && b.etaMins ? `<div class="text-[10px] text-slate-500 mt-1">ETA ${esc(b.etaMins)} min</div>` : ''),
   value: b => `<span class="font-semibold">${inr(b.valuationAmount)}</span>`,
+  loan: b => b.loanAmount ? inr(b.loanAmount) : '—',
+  fee: b => b.fee != null ? inr(b.fee) : '—',
   rating: b => b.rating ? stars(b.rating) : '—'
 };
+
 // ---------- date filter ----------
 const DATE_PRESETS = [['all', 'All time'], ['today', 'Today'], ['yesterday', 'Yesterday'], ['this_week', 'This week'], ['last7', 'Last 7 days'], ['this_month', 'This month'], ['last30', 'Last 30 days']];
 let dateFilter = { preset: 'all', from: '', to: '' };
@@ -373,24 +466,27 @@ function dateRange(f) {
   }
 }
 function applyDateFilter(list) { const [a, b] = dateRange(dateFilter); return list.filter(x => { const d = new Date(x.requestedAt); return (!a || d >= a) && (!b || d < b); }); }
-function dateFilterBar(shown, total) {
+function dateFilterBar(shown, total, csv, showSummary = true) {
   const [a, b] = dateRange(dateFilter);
   const fmt = d => d.toLocaleDateString('en-IN', { day: '2-digit', month: 'short', year: 'numeric' });
   const label = dateFilter.preset === 'all' ? 'All time' : `${a ? fmt(a) : 'Start'} to ${b ? fmt(addDays(b, -1)) : 'today'}`;
   const sum = shown.reduce((s, x) => s + (x.valuationAmount || 0), 0);
+  if (csv) currentExport = { name: csv, header: BOOKING_CSV_HEADER, rows: shown.map(bookingCsvRow) };
   return `<div class="flex flex-wrap items-end gap-3 mb-4">
     <div class="flex flex-wrap gap-1 bg-slate-950 p-1 rounded-xl border border-slate-800">${DATE_PRESETS.map(([k, l]) => `<button class="btn ${dateFilter.preset === k ? 'tab-on' : 'text-slate-400 hover:text-white'}" onclick="setDatePreset('${k}')">${l}</button>`).join('')}</div>
     <div class="flex items-end gap-2"><div><label class="lbl" for="df-from">From</label><input id="df-from" data-keep type="date" class="inp" max="${ymd(new Date())}" value="${a ? ymd(a) : ''}" onchange="setDateCustom()"></div>
       <div><label class="lbl" for="df-to">To</label><input id="df-to" data-keep type="date" class="inp" max="${ymd(new Date())}" value="${b ? ymd(addDays(b, -1)) : ''}" onchange="setDateCustom()"></div></div>
-    <div class="text-xs text-slate-400 md:ml-auto">${label} · <span class="text-slate-200 font-semibold">${shown.length}</span> of ${total} bookings · ${inr(sum)} valued</div></div>`;
+    ${csv ? `<button class="btn bg-slate-800 hover:bg-slate-700 flex items-center gap-1" onclick="exportCurrent()"><i data-lucide="download" class="w-3.5 h-3.5"></i> Download CSV</button>` : ''}
+    ${showSummary ? `<div class="text-xs text-slate-400 md:ml-auto">${label} · <span class="text-slate-200 font-semibold">${shown.length}</span> of ${total} bookings · ${inr(sum)} valued</div>` : `<div class="text-xs text-slate-400 md:ml-auto">${label}</div>`}</div>`;
 }
 window.setDatePreset = k => { dateFilter = { preset: k, from: '', to: '' }; refresh(); };
 window.setDateCustom = () => { dateFilter = { preset: 'custom', from: $('df-from').value, to: $('df-to').value }; if (document.activeElement) document.activeElement.blur(); refresh(); };
 function stat(label, value, sub = '') { return `<div class="card p-4"><div class="text-[11px] text-slate-400">${label}</div><div class="text-2xl font-bold mt-1">${value}</div><div class="text-[11px] text-slate-500">${sub}</div></div>`; }
 
 // ---------- GLO ----------
+let pendingRepeat = null; // { refId, lan } when the customer came back for a fresh valuation
 async function viewBook() {
-  const lan = $('bk-lan')?.value || '';
+  const lan = $('bk-lan')?.value || (pendingRepeat ? pendingRepeat.lan : '') || '';
   const m = await api('/matches');
   const rows = m.valuers.map(v => {
     const ok = v.status === 'available' && !v.blacklisted;
@@ -400,14 +496,14 @@ async function viewBook() {
   $('view').innerHTML = `
   <div class="grid lg:grid-cols-3 gap-5">
     <div class="card p-5 space-y-4 h-fit">
-      <div><div class="text-[11px] text-slate-400">Your branch</div><div class="font-bold">${esc(m.branch.branchName)}</div><div class="text-xs text-slate-400">${esc(m.branch.locality)} · ${esc(m.branch.branchCode)}</div></div>
-      <div><label class="lbl">Loan account number (LAN), optional</label><input id="bk-lan" data-keep class="inp font-mono" placeholder="e.g. GL2026001234" value="${esc(lan)}"></div>
-      <p class="text-[11px] text-slate-500">A reference ID is generated automatically for each request.</p>
-      <p class="text-[11px] text-slate-500">Add the LAN if you have it, then pick a valuer from the list. Valuers who declined your earlier requests are hidden${m.hiddenAfterRejection ? ` (${m.hiddenAfterRejection} hidden)` : ''}.</p>
+      <div><div class="text-[11px] text-slate-400">Your branch</div><div class="font-bold">${esc(m.branch.branchName)}</div><div class="text-xs text-slate-400">${esc(m.branch.bankName || '')} · ${esc(m.branch.locality || '')} · ${esc(m.branch.branchCode)}</div></div>
+      ${pendingRepeat ? `<div class="text-xs bg-amber-500/10 border border-amber-500/30 text-amber-200 rounded-lg p-3">Repeat valuation for ${esc(pendingRepeat.refId)}. <button class="underline" onclick="cancelRepeat()">Cancel</button></div>` : ''}
+      <div><label class="lbl">Loan account number (LAN), optional now</label><input id="bk-lan" data-keep class="inp font-mono" placeholder="e.g. GL2026001234" value="${esc(lan)}"></div>
+      <p class="text-[11px] text-slate-500">You can add the LAN now or when you close the case; it is required at closure. A reference ID is created for every request. Valuers who declined your earlier requests are hidden${m.hiddenAfterRejection ? ` (${m.hiddenAfterRejection} hidden)` : ''}.</p>
     </div>
     <div class="card p-5 lg:col-span-2">
-      <div class="flex justify-between items-center mb-3"><h2 class="font-bold">Valuers near you</h2><span class="text-xs text-slate-400">${m.valuers.filter(v => v.status === 'available').length} available · sorted by distance</span></div>
-      ${table(['Valuer', 'Agency', 'Distance', 'Rating', 'Status', ''], rows)}
+      <div class="flex justify-between items-center mb-3"><h2 class="font-bold">Valuers near you</h2><span class="text-xs text-slate-400">${m.valuers.filter(v => v.status === 'available').length} available · nearest first</span></div>
+      ${table(['Valuer', 'Agency', 'Distance', 'Rating', 'Status', ''], rows || '<tr><td colspan="6" class="text-center text-slate-500 italic py-8">No valuers are mapped to your branch yet.</td></tr>')}
     </div>
   </div>
   <div class="card p-3 mt-5"><div class="flex justify-between text-xs text-slate-400 mb-2 px-1"><span>Valuers around ${esc(m.branch.branchName)}</span><span><span style="color:#10b981">●</span> available <span style="color:#eab308">●</span> on a job <span style="color:#64748b">●</span> offline</span></div><div id="book-map" class="h-80 rounded-lg overflow-hidden"></div></div>`;
@@ -418,17 +514,20 @@ async function viewBook() {
   m.valuers.forEach(v => { if (v.lat == null) return; pts.push([v.lat, v.lng]); L.marker([v.lat, v.lng], { icon: dot(v.blacklisted ? '#ef4444' : STATUS_COLOR[v.status] || '#64748b', 12) }).addTo(map).bindTooltip(`${esc(v.name)} · ${v.distanceKm.toFixed(1)} km`); });
   map.fitBounds(L.latLngBounds(pts.slice(0, 9)).pad(0.15));
 }
+window.cancelRepeat = () => { pendingRepeat = null; refresh(); };
 window.requestValuer = async sysId => {
   const lan = $('bk-lan').value.trim();
   try {
-    await api('/bookings', { method: 'POST', body: { valuerSysId: sysId, lan } });
-    $('bk-lan').value = '';
+    await api('/bookings', { method: 'POST', body: { valuerSysId: sysId, lan, repeatOf: pendingRepeat ? pendingRepeat.refId : undefined } });
+    $('bk-lan').value = ''; pendingRepeat = null;
     await poll(); refresh();
   } catch (err) { toast('Could not send request', err.message, 'rejected'); }
 };
 async function viewGloBookings() {
   const list = await api('/bookings');
+  cache.lastGloList = list;
   const live = list.filter(b => b.status === 'accepted' || b.status === 'arrived');
+  const toClose = list.filter(b => b.status === 'valued');
   const shown = applyDateFilter(list);
   const liveCards = live.map(b => `<div class="card p-4 space-y-3 ${b.status === 'arrived' ? 'border-purple-500/50' : 'border-cyan-500/40'}">
     <div class="flex justify-between items-start"><div><div class="text-[11px] text-slate-400"><span class="font-mono">${esc(b.refId || b.bookingId)}</span>${b.lan ? ` · LAN <span class="font-mono">${esc(b.lan)}</span>` : ''}</div><div class="font-bold">${esc(valuerName(b.valuerSysId))}</div><div class="text-[11px] text-slate-500">${esc(agencyName(b.agencyId))}</div></div>${pill(b.status)}</div>
@@ -436,12 +535,33 @@ async function viewGloBookings() {
     <div id="ginfo-${esc(b.bookingId)}" class="text-xs text-slate-300">Loading live location…</div>
     ${b.status === 'arrived' ? `<button class="btn w-full bg-purple-600 hover:bg-purple-700 py-2.5" onclick="reviewCheckin('${esc(b.bookingId)}')">Review check-in &amp; start valuation</button>` : ''}
   </div>`).join('');
+  const closeCards = toClose.map(b => `<div class="card p-4 space-y-2 border-orange-500/40"><div class="flex justify-between items-start gap-2"><div><div class="text-[11px] text-slate-400 font-mono">${esc(b.refId)}${b.lan ? ' · LAN ' + esc(b.lan) : ''}</div><div class="font-bold">${esc(valuerName(b.valuerSysId))} · ${inr(b.valuationAmount)}</div><div class="text-[11px] text-slate-500">${C.goods(b)}</div></div>${pill(b.status)}</div>
+    <div class="flex gap-2"><button class="btn flex-1 bg-orange-500 hover:bg-orange-600 text-slate-950" onclick="closeCase('${esc(b.bookingId)}')">Close case</button>${!b.rating ? `<button class="btn bg-amber-500/20 text-amber-200 border border-amber-500/30" onclick="rateBooking('${esc(b.bookingId)}')">Rate valuer</button>` : ''}</div></div>`).join('');
   $('view').innerHTML = (live.length ? `<h2 class="font-bold mb-3">Live tracking</h2><div class="grid md:grid-cols-2 gap-4 mb-6">${liveCards}</div>` : '') +
-    `<div class="card p-5"><h2 class="font-bold mb-3">Bookings at ${esc(session.branchName)}</h2>${dateFilterBar(shown, list.length)}${table(['Booking', 'LAN · Ref ID', 'Valuer', 'Items & weight', 'Status', 'Valuation', 'Rating', ''],
-    bookingRows(shown, [C.id, C.lan, C.valuer, C.goods, C.status, C.value, C.rating], b => b.status === 'completed' && !b.rating ? `<button class="btn bg-amber-500 hover:bg-amber-600 text-slate-950" onclick="rateBooking('${esc(b.bookingId)}')">Rate valuer</button>`
-      : b.status === 'arrived' ? `<button class="btn bg-purple-600 hover:bg-purple-700" onclick="reviewCheckin('${esc(b.bookingId)}')">Review check-in</button>` : ''))}</div>`;
+    (toClose.length ? `<h2 class="font-bold mb-3">Valued, waiting for you to close</h2><div class="grid md:grid-cols-2 gap-4 mb-6">${closeCards}</div>` : '') +
+    `<div class="card p-5"><h2 class="font-bold mb-3">Bookings at ${esc(session.branchName)}</h2>${dateFilterBar(shown, list.length, `bookings-${session.branchCode}-${ymd(new Date())}.csv`)}${table(['Booking', 'LAN · Ref ID', 'Valuer', 'Items & weight', 'Status', 'Valuation', 'Loan', 'Rating', ''],
+    bookingRows(shown, [C.id, C.lan, C.valuer, C.goods, C.status, C.value, C.loan, C.rating], b => [
+      b.status === 'arrived' ? `<button class="btn bg-purple-600 hover:bg-purple-700" onclick="reviewCheckin('${esc(b.bookingId)}')">Review check-in</button>` : '',
+      b.status === 'valued' ? `<button class="btn bg-orange-500 hover:bg-orange-600 text-slate-950" onclick="closeCase('${esc(b.bookingId)}')">Close case</button>` : '',
+      ['valued', ...CLOSED, 'completed'].includes(b.status) && !b.rating ? `<button class="btn bg-amber-500 hover:bg-amber-600 text-slate-950 ml-1" onclick="rateBooking('${esc(b.bookingId)}')">Rate</button>` : '',
+      b.status === 'closed_not_interested' ? `<button class="btn bg-slate-800 hover:bg-slate-700 ml-1" onclick="bookAgain('${esc(b.refId)}', '${esc(b.lan || '')}')">Book again</button>` : ''
+    ].join('')))}</div>`;
   live.forEach(b => trackBooking(b.bookingId, 'gmap-' + b.bookingId, 'ginfo-' + b.bookingId));
 }
+window.bookAgain = (refId, lan) => { pendingRepeat = { refId, lan }; showTab('book'); };
+window.closeCase = id => {
+  const b = (cache.lastGloList || []).find(x => x.bookingId === id) || {};
+  openModal('Close case', `<form class="space-y-4">
+    <p class="text-xs text-slate-400">${esc(b.refId || id)} · valued at ${inr(b.valuationAmount)}. The LAN is required to close the case, so billing can be matched.</p>
+    <div class="grid grid-cols-2 gap-2 text-sm">
+      <label class="card p-3 cursor-pointer flex gap-2 items-center"><input type="radio" name="outcome" value="disbursed" checked onchange="$('cc-loan').classList.remove('hidden')"> Loan disbursed</label>
+      <label class="card p-3 cursor-pointer flex gap-2 items-center"><input type="radio" name="outcome" value="not_interested" onchange="$('cc-loan').classList.add('hidden')"> Customer not interested</label></div>
+    <div><label class="lbl" for="cc-lan">Loan account / application number (LAN) *</label><input id="cc-lan" name="lan" class="inp font-mono" required value="${esc(b.lan || '')}" placeholder="e.g. GL2026001234"></div>
+    <div id="cc-loan"><label class="lbl" for="cc-amt">Disbursed loan amount (₹) *</label><input id="cc-amt" name="loanAmount" type="number" min="1" class="inp" placeholder="e.g. 250000"></div>
+    <p class="form-err text-xs text-red-400 hidden"></p>
+    <button type="submit" class="btn w-full bg-orange-500 hover:bg-orange-600 text-slate-950 py-2.5">Close case</button></form>`,
+    async fd => { await api(`/bookings/${id}/close`, { method: 'POST', body: { outcome: fd.get('outcome'), lan: fd.get('lan'), loanAmount: fd.get('loanAmount') } }); toast('Case closed', `${b.refId || id} is closed.`, 'closed'); refresh(); });
+};
 window.reviewCheckin = async id => {
   try {
     const r = await api(`/bookings/${id}/checkin-review`);
@@ -469,41 +589,145 @@ async function showRatings() {
   openModal('Valuer ratings', `<div class="space-y-2 text-xs">${rows.map(r => `<div class="flex justify-between items-center p-2 bg-slate-950 rounded-lg border border-slate-800"><div><div class="font-semibold">${esc(r.name)}</div><div class="text-[10px] text-slate-500">${esc(r.sysId)} · ${esc(agencyName(r.agencyId))} · ${r.completed} done</div></div><div class="text-right">${stars(r.avgRating)}<div class="text-[10px] text-slate-500">${r.ratingCount} rating${r.ratingCount === 1 ? '' : 's'}</div></div></div>`).join('')}</div>`);
 }
 
-// ---------- Onboarding (HO only) ----------
+// ---------- Valuer forms (HO and agency) ----------
 let pendingFace = null;
 window.onboardFace = async () => { const r = await captureFace('Valuer face photo', 'Take or upload a clear photo of the valuer. It is used to verify them at branch check-in.'); if (r) { pendingFace = r; if ($('ob-face-btn')) $('ob-face-btn').textContent = 'Face photo added ✓'; } };
-async function viewOnboarding() {
-  const branchOpts = cache.branches.map(b => `<option value="${esc(b.branchCode)}">${esc(b.branchName)} (${esc(b.branchCode)})</option>`).join('');
+const f = (name, label, ph = '', req = false, type = 'text') => `<div><label class="lbl">${label}${req ? ' *' : ''}</label><input name="${name}" type="${type}" data-keep class="inp" placeholder="${esc(ph)}" ${req ? 'required' : ''}></div>`;
+const fileIn = (name, label) => `<div><label class="lbl">${label}</label><input name="${name}" type="file" accept="application/pdf,image/*" class="inp text-xs"></div>`;
+const addressBlock = (name, label, ph) => `<div><label class="lbl">${label} *</label><div class="flex gap-2"><input name="${name}" data-keep class="inp" placeholder="${esc(ph)}"><button type="button" class="btn bg-slate-800 hover:bg-slate-700 shrink-0" onclick="locateInto(this.closest('form'))">Locate</button></div>
+  <div class="geo-out text-[10px] text-slate-500 mt-1">Press Locate to find it on the map, or type latitude and longitude below.</div>
+  <div class="grid grid-cols-2 gap-2 mt-1"><input name="lat" data-keep class="inp text-xs" placeholder="Latitude" required><input name="lng" data-keep class="inp text-xs" placeholder="Longitude" required></div></div>`;
+function branchChecks(selected = []) {
+  return `<div class="max-h-32 overflow-y-auto grid grid-cols-2 gap-1 text-xs border border-slate-800 rounded-lg p-2">${cache.branches.map(b => `<label class="flex gap-1.5 items-center"><input type="checkbox" name="branchCodes" value="${esc(b.branchCode)}" ${selected.includes(b.branchCode) ? 'checked' : ''}> ${esc(b.branchName)}</label>`).join('')}</div>`;
+}
+function valuerForm(forAgency) {
   const agencyOpts = `<option value="">Independent (no agency)</option>` + cache.agencies.map(a => `<option value="${esc(a.agencyId)}">${esc(a.agencyName)}</option>`).join('');
-  const f = (name, label, ph = '', req = false) => `<div><label class="lbl">${label}${req ? ' *' : ''}</label><input name="${name}" data-keep class="inp" placeholder="${ph}" ${req ? 'required' : ''}></div>`;
-  const box = (key, title, color, fields) => `<form data-kind="${key}" class="card p-4 space-y-2.5"><div class="text-xs font-bold ${color} border-b border-slate-800 pb-2">${title}</div>${fields}<p class="form-err text-xs text-red-400 hidden"></p><button class="btn w-full bg-slate-800 hover:bg-slate-700">Save</button></form>`;
-  const list = (title, items) => `<div class="card p-3"><div class="text-[11px] text-slate-400 mb-2">${title} (${items.length})</div><div class="space-y-1 max-h-40 overflow-y-auto text-xs">${items.join('')}</div></div>`;
-  $('view').innerHTML = `<div class="grid lg:grid-cols-3 gap-5"><div class="lg:col-span-2 grid md:grid-cols-2 gap-4">
-    ${box('branch', 'Branch', 'text-blue-300', f('branchCode', 'Branch code', 'DEMO0006', true) + f('branchName', 'Branch name', 'HSR Layout Branch', true) + f('locality', 'Locality', 'HSR Layout, Bengaluru') + f('coords', 'Coordinates (lat, lng)', '12.9116, 77.6474', true) + f('geofenceRadiusThreshold', 'Geofence radius (m)', '50') + f('operatingHoursWindow', 'Operating hours', '09:30 AM - 04:30 PM'))}
-    ${box('glo', 'GLO', 'text-purple-300', f('employeeId', 'Employee ID', 'GLO111', true) + f('fullName', 'Full name', '', true) + f('contactMobile', 'Mobile') + f('email', 'Email') + `<div><label class="lbl">Role</label><select name="roleDesignation" class="inp"><option>Primary GLO</option><option>Backup GLO</option><option>Branch Manager</option></select></div><div><label class="lbl">Branch *</label><select name="allocatedBranchCode" class="inp">${branchOpts}</select></div>`)}
-    ${box('agency', 'Valuer agency', 'text-amber-300', f('agencyId', 'Agency registration ID', 'AG04', true) + f('agencyName', 'Agency name', '', true) + f('officerName', 'Nodal officer') + f('contactMobile', 'Nodal officer mobile') + f('email', 'Nodal officer email'))}
-    ${box('valuer', 'Valuer', 'text-emerald-300', f('sysId', 'Valuer ID', 'VAL021', true) + f('name', 'Full name', '', true) + f('contactMobile', 'Mobile') + f('coords', 'Current location (lat, lng)', '12.93, 77.62', true) + `<div><label class="lbl">Agency</label><select name="agencyId" class="inp">${agencyOpts}</select></div><button type="button" id="ob-face-btn" class="btn w-full bg-slate-950 border border-slate-700 hover:border-emerald-500" onclick="onboardFace()">${pendingFace ? 'Face photo added ✓' : 'Add face photo (optional)'}</button>`)}
-    <p class="md:col-span-2 text-[11px] text-slate-500">New GLO, agency and valuer accounts can log in with the password <span class="font-mono">demo123</span>.</p>
-  </div><div class="space-y-3">
-    ${list('Branches', cache.branches.map(b => `<div class="flex justify-between"><span>${esc(b.branchName)}</span><span class="font-mono text-slate-500">${esc(b.branchCode)}</span></div>`))}
-    ${list('GLOs', cache.glos.map(g => `<div class="flex justify-between"><span>${esc(g.fullName)}</span><span class="font-mono text-slate-500">${esc(g.employeeId)} · ${esc(g.allocatedBranchCode)}</span></div>`))}
-    ${list('Agencies', cache.agencies.map(a => `<div class="flex justify-between"><span>${esc(a.agencyName)}</span><span class="font-mono text-slate-500">${esc(a.agencyId)}</span></div>`))}
-    ${list('Valuers', cache.valuers.map(v => `<div class="flex justify-between"><span>${esc(v.name)}${v.hasFace ? ' <span class="text-emerald-400" title="Face registered">●</span>' : ''}</span><span class="font-mono text-slate-500">${esc(v.sysId)} · ${esc(v.agencyId || 'Indep.')}</span></div>`))}
-  </div></div>`;
-  $('view').querySelectorAll('form[data-kind]').forEach(form => form.onsubmit = async e => {
+  return `<form id="valuer-form" class="space-y-2.5">
+    <div class="grid sm:grid-cols-2 gap-2.5">${f('sysId', 'Valuer ID (leave blank to auto-generate)', `${cache.settings.valuerIdPrefix}021`)}${f('name', 'Full name', '', true)}${f('contactMobile', 'Mobile')}${f('email', 'Email', '', false, 'email')}
+    <div><label class="lbl">KYC ID type</label><select name="kycIdType" class="inp">${KYC_TYPES.map(k => `<option>${k}</option>`).join('')}</select></div>${f('kycIdNumber', 'KYC ID number')}
+    ${fileIn('kycDoc', 'KYC copy (PDF or image, up to 2 MB)')}${fileIn('authorityLetter', 'Agency authority letter (one-time)')}</div>
+    ${addressBlock('baseAddress', 'Base / residence address', 'e.g. 12 Main Road, Shanti Nagar, Bengaluru')}
+    ${forAgency ? '' : `<div><label class="lbl">Agency</label><select name="agencyId" class="inp">${agencyOpts}</select></div>`}
+    <div><label class="lbl">Branches this valuer can serve (leave all unticked for any branch in the cities below)</label>${branchChecks()}</div>
+    ${f('cities', 'Or cities / areas they serve, comma separated', 'Bengaluru')}
+    <button type="button" id="ob-face-btn" class="btn w-full bg-slate-950 border border-slate-700 hover:border-emerald-500" onclick="onboardFace()">${pendingFace ? 'Face photo added ✓' : 'Add face photo (optional; otherwise the valuer registers it at first login)'}</button>
+    <p class="form-err text-xs text-red-400 hidden"></p>
+    <button class="btn w-full bg-emerald-600 hover:bg-emerald-700 py-2.5">${forAgency && cache.settings.approvalMode !== 'ho_only' ? 'Send to head office for approval' : 'Add valuer'}</button>
+    <p class="text-[11px] text-slate-500">The valuer logs in with the password <span class="font-mono">demo123</span> and completes eKYC and face registration at first login.</p></form>`;
+}
+function wireValuerForm(onDone) {
+  const form = $('valuer-form'); if (!form) return;
+  form.onsubmit = async e => {
     e.preventDefault();
-    const d = Object.fromEntries(new FormData(form)); const kind = form.dataset.kind; const err = form.querySelector('.form-err'); err.classList.add('hidden');
+    const err = form.querySelector('.form-err'); err.classList.add('hidden');
+    const btn = form.querySelector('button:not([type=button])'); btn.disabled = true;
     try {
-      if (d.coords !== undefined) { const [lat, lng] = d.coords.split(',').map(s => parseFloat(s)); if (isNaN(lat) || isNaN(lng)) throw new Error('Coordinates must look like 12.93, 77.62'); delete d.coords; if (kind === 'branch') d.location = { type: 'Point', coordinates: [lng, lat] }; else Object.assign(d, { lat, lng }); }
-      const path = { branch: '/branches', glo: '/glos', agency: '/agencies', valuer: '/valuers' }[kind];
-      await api(path, { method: 'POST', body: d });
-      if (kind === 'valuer' && pendingFace) { await api(`/valuers/${encodeURIComponent(d.sysId)}/face`, { method: 'POST', body: pendingFace }); pendingFace = null; }
-      form.reset(); document.activeElement.blur(); toast('Saved', `${kind === 'glo' ? 'GLO' : kind[0].toUpperCase() + kind.slice(1)} added.`, 'completed'); refresh();
-    } catch (ex) { err.textContent = ex.message; err.classList.remove('hidden'); }
-  });
+      const fd = new FormData(form);
+      const body = Object.fromEntries([...fd.entries()].filter(([k, v]) => typeof v === 'string' && k !== 'branchCodes'));
+      body.branchCodes = fd.getAll('branchCodes');
+      body.kycDoc = await readFile(form.kycDoc.files[0], 'KYC copy');
+      body.authorityLetter = await readFile(form.authorityLetter.files[0], 'Authority letter');
+      const v = await api('/valuers', { method: 'POST', body });
+      if (pendingFace) { await api(`/valuers/${encodeURIComponent(v.sysId)}/face`, { method: 'POST', body: pendingFace }); pendingFace = null; }
+      toast(v.approval === 'pending' ? 'Sent for approval' : 'Valuer added', `${v.name} (${v.sysId}) ${v.approval === 'pending' ? 'is waiting for head office approval.' : 'can now be booked.'}`, 'approved');
+      onDone();
+    } catch (ex) { err.textContent = ex.message; err.classList.remove('hidden'); btn.disabled = false; }
+  };
+}
+// Bulk upload of valuers from Excel or CSV
+const BULK_HEADERS = ['sysId', 'name', 'contactMobile', 'email', 'kycIdType', 'kycIdNumber', 'baseAddress', 'lat', 'lng', 'agencyId', 'branchCodes', 'cities'];
+window.downloadTemplate = () => downloadCsv('valuer-upload-template.csv', BULK_HEADERS, [['', 'Example Valuer', '+91 90000 00000', 'valuer@example.com', 'PAN', 'ABCDE1234F', 'Shanti Nagar, Bengaluru', '12.9568', '77.5980', session.role === 'agency' ? session.id : 'AG01', 'DEMO0001|DEMO0003', 'Bengaluru']]);
+function bulkCard() {
+  return `<div class="card p-4 space-y-3"><div class="font-bold text-sm">Bulk upload valuers</div>
+    <p class="text-xs text-slate-400">Upload an Excel (.xlsx) or CSV file with one valuer per row. Columns: ${BULK_HEADERS.join(', ')}. Separate several branch codes or cities with |. Rows without latitude and longitude are located from the address.${session.role === 'agency' ? ' The agency column is ignored; all rows go to your agency.' : ''}</p>
+    <div class="flex flex-wrap gap-2 items-center"><button class="btn bg-slate-800 hover:bg-slate-700" onclick="downloadTemplate()">Download template</button><input id="bulk-file" type="file" accept=".xlsx,.xls,.csv" class="inp text-xs max-w-xs" onchange="readBulk()"></div>
+    <div id="bulk-preview" class="text-xs"></div></div>`;
+}
+let bulkRows = [];
+window.readBulk = async () => {
+  const file = $('bulk-file').files[0]; if (!file) return;
+  $('bulk-preview').textContent = 'Reading the file…';
+  try {
+    await loadXlsx();
+    const wb = XLSX.read(await file.arrayBuffer(), { type: 'array' });
+    const raw = XLSX.utils.sheet_to_json(wb.Sheets[wb.SheetNames[0]], { defval: '' });
+    const norm = k => String(k).toLowerCase().replace(/[^a-z]/g, '');
+    const map = Object.fromEntries(BULK_HEADERS.map(h => [norm(h), h]));
+    Object.assign(map, { valuerid: 'sysId', mobile: 'contactMobile', address: 'baseAddress', latitude: 'lat', longitude: 'lng', agency: 'agencyId', branches: 'branchCodes', fullname: 'name' });
+    bulkRows = raw.map(r => { const o = {}; Object.entries(r).forEach(([k, v]) => { const h = map[norm(k)]; if (h) o[h] = String(v).trim(); }); o.branchCodes = (o.branchCodes || '').split('|').map(s => s.trim()).filter(Boolean); o.cities = (o.cities || '').split('|').map(s => s.trim()).filter(Boolean); return o; }).filter(r => r.name);
+    if (!bulkRows.length) throw new Error('No rows with a name column were found.');
+    const needGeo = bulkRows.filter(r => !(r.lat && r.lng) && r.baseAddress).length;
+    $('bulk-preview').innerHTML = `<div class="mb-2">${bulkRows.length} valuers found${needGeo ? `; ${needGeo} will be located from their address (about one second each)` : ''}.</div>
+      ${table(['Name', 'Mobile', 'Address', 'Lat, lng', 'Branches / cities'], bulkRows.slice(0, 20).map(r => `<tr class="border-t border-slate-800"><td>${esc(r.name)}</td><td>${esc(r.contactMobile || '')}</td><td>${esc(r.baseAddress || '')}</td><td>${esc(r.lat || '')} ${esc(r.lng || '')}</td><td>${esc([...r.branchCodes, ...r.cities].join(', '))}</td></tr>`).join(''))}
+      <button class="btn bg-emerald-600 hover:bg-emerald-700 mt-3" onclick="uploadBulk()">Upload ${bulkRows.length} valuers</button>`;
+  } catch (e) { $('bulk-preview').innerHTML = `<span class="text-red-300">${esc(e.message)}</span>`; }
+};
+window.uploadBulk = async () => {
+  const out = $('bulk-preview');
+  try {
+    for (let i = 0; i < bulkRows.length; i++) {
+      const r = bulkRows[i];
+      if (!(r.lat && r.lng) && r.baseAddress) { out.firstElementChild.textContent = `Locating ${i + 1} of ${bulkRows.length}: ${r.name}…`; try { const g = await geocode(r.baseAddress); r.lat = g.lat; r.lng = g.lng; } catch (e) {} await new Promise(res => setTimeout(res, 1100)); }
+    }
+    const res = await api('/valuers/bulk', { method: 'POST', body: { rows: bulkRows } });
+    out.innerHTML = `<div class="text-emerald-300 font-semibold">${res.created.length} valuers added${res.pending ? ' and sent to head office for approval' : ''}.</div>${res.errors.length ? `<div class="text-red-300 mt-2">${res.errors.length} rows were not added:</div><ul class="list-disc ml-5 text-red-200">${res.errors.map(e => `<li>Row ${e.row} ${esc(e.name)}: ${esc(e.message)}</li>`).join('')}</ul>` : ''}`;
+    bulkRows = []; $('bulk-file').value = '';
+  } catch (e) { out.innerHTML = `<span class="text-red-300">${esc(e.message)}</span>`; }
+};
+window.editMapping = sysId => {
+  const v = cache.valuers.find(x => x.sysId === sysId); if (!v) return;
+  openModal(`Where ${v.name} can work`, `<form class="space-y-3"><div><label class="lbl">Branches (leave all unticked to allow any branch in the cities below)</label>${branchChecks(v.branchCodes || [])}</div>
+    <div><label class="lbl">Cities / areas, comma separated</label><input name="cities" class="inp" value="${esc((v.cities || []).join(', '))}"></div>
+    <p class="form-err text-xs text-red-400 hidden"></p><button type="submit" class="btn w-full bg-blue-600 hover:bg-blue-700 py-2.5">Save mapping</button></form>`,
+    async fd => { await api(`/valuers/${encodeURIComponent(sysId)}/mapping`, { method: 'PUT', body: { branchCodes: fd.getAll('branchCodes'), cities: fd.get('cities') } }); refresh(); });
+};
+window.disengage = sysId => {
+  const v = cache.valuers.find(x => x.sysId === sysId);
+  openModal(`Disengage ${v ? v.name : sysId}?`, `<form class="space-y-3"><p class="text-sm text-slate-300">The valuer will stop appearing to branches and will not be able to log in. Head office can re-engage them later.</p>
+    <div><label class="lbl">Reason</label><select name="reason" class="inp"><option>Left the agency</option><option>Poor performance</option><option>Valuation quality concerns</option><option>Other</option></select></div>
+    <p class="form-err text-xs text-red-400 hidden"></p><button type="submit" class="btn w-full bg-red-600 hover:bg-red-700 py-2.5">Disengage</button></form>`,
+    async fd => { await api(`/valuers/${encodeURIComponent(sysId)}/disengage`, { method: 'POST', body: { reason: fd.get('reason') } }); refresh(); });
+};
+window.reengage = async sysId => { try { await api(`/valuers/${encodeURIComponent(sysId)}/reengage`, { method: 'POST' }); refresh(); } catch (e) { toast('Not changed', e.message, 'rejected'); } };
+function valuerStateBadge(v) {
+  if (v.active === false) return `<span class="pill text-red-300 border-red-500/30" title="${esc(v.disengagedReason || '')}">Disengaged</span>`;
+  if (v.approval === 'pending') return '<span class="pill text-amber-300 border-amber-500/30">Awaiting HO approval</span>';
+  if (v.approval === 'rejected') return `<span class="pill text-red-300 border-red-500/30" title="${esc(v.rejectReason || '')}">Not approved</span>`;
+  return { available: '<span class="pill text-emerald-300 border-emerald-500/30">Available</span>', engaged: '<span class="pill text-yellow-300 border-yellow-500/30">On a job</span>', offline: '<span class="pill text-slate-400 border-slate-600">Offline</span>' }[v.status] || esc(v.status);
+}
+const mappingText = v => v.branchCodes && v.branchCodes.length ? v.branchCodes.map(branchName).join(', ') : v.cities && v.cities.length ? v.cities.join(', ') : 'Any branch';
+const docLinks = v => [v.hasKycDoc ? `<button class="underline text-blue-300" onclick="openDoc('valuer','${esc(v.sysId)}','kycDoc','KYC copy: ${esc(v.name)}')">KYC</button>` : '', v.hasAuthorityLetter ? `<button class="underline text-blue-300" onclick="openDoc('valuer','${esc(v.sysId)}','authorityLetter','Authority letter: ${esc(v.name)}')">Letter</button>` : ''].filter(Boolean).join(' · ') || '—';
+function valuerTable(valuers, ratings, manager) {
+  const rmap = Object.fromEntries((ratings || []).map(r => [r.sysId, r]));
+  return table(['Valuer', 'Status', 'Serves', 'KYC', 'Face / eKYC', 'Rating', 'Done', 'Declines', ''], valuers.map(v => { const r = rmap[v.sysId] || {}; return `<tr class="border-t border-slate-800"><td><div class="font-semibold">${esc(v.name)}</div><div class="text-[10px] font-mono text-slate-500">${esc(v.sysId)}${manager === 'ho' ? ' · ' + esc(agencyName(v.agencyId)) : ''}</div></td>
+    <td>${valuerStateBadge(v)}</td><td class="text-[11px]">${esc(mappingText(v))}</td><td class="text-[11px]">${esc(v.kycIdType || '')} ${esc(v.kycIdNumber || '')}<div>${docLinks(v)}</div></td>
+    <td class="text-[11px]">${v.hasFace ? '<span class="text-emerald-300">Face ✓</span>' : '<span class="text-slate-500">No face</span>'} · ${v.ekyc && v.ekyc.status !== 'none' ? '<span class="text-emerald-300">eKYC recorded</span>' : '<span class="text-slate-500">No eKYC</span>'}</td>
+    <td>${stars(r.avgRating)}</td><td>${r.completed || 0}</td><td>${v.rejectionsCount || 0}</td>
+    <td class="text-right whitespace-nowrap">${v.approval === 'approved' || !v.approval ? `<button class="btn bg-slate-800 hover:bg-slate-700" onclick="editMapping('${esc(v.sysId)}')">Mapping</button>` : ''}
+      ${v.active !== false && v.approval !== 'rejected' ? `<button class="btn bg-red-600/20 text-red-300 border border-red-500/30 ml-1" onclick="disengage('${esc(v.sysId)}')">Disengage</button>` : ''}
+      ${v.active === false && manager === 'ho' ? `<button class="btn bg-emerald-600/20 text-emerald-300 border border-emerald-500/30 ml-1" onclick="reengage('${esc(v.sysId)}')">Re-engage</button>` : ''}</td></tr>`; }).join('') || '<tr><td colspan="9" class="text-center text-slate-500 italic py-6">No valuers yet.</td></tr>');
 }
 
 // ---------- Valuer ----------
+function viewValuerSetup(me) {
+  const ekycDone = me.ekyc && me.ekyc.status !== 'none';
+  $('view').innerHTML = `<div class="max-w-xl mx-auto space-y-4">
+    <div class="card p-5"><h2 class="font-bold text-lg">Welcome, ${esc(me.name)}</h2><p class="text-sm text-slate-400 mt-1">Two quick steps before you can take valuation requests.</p></div>
+    <div class="card p-5 space-y-3 ${ekycDone ? 'border-emerald-500/40' : ''}"><div class="font-bold">1. eKYC ${ekycDone ? '<span class="text-emerald-300 text-sm">✓ recorded</span>' : ''}</div>
+      ${ekycDone ? `<p class="text-xs text-slate-400">PAN ${esc(me.ekyc.panMasked)} · Aadhaar ending ${esc(me.ekyc.aadhaarLast4)}. Online verification will run once the bank's KYC provider is connected.</p>` : `<form id="ekyc-form" class="space-y-2.5">
+        <div class="grid grid-cols-2 gap-2.5"><div><label class="lbl">PAN *</label><input name="pan" class="inp font-mono uppercase" placeholder="ABCDE1234F" required maxlength="10"></div><div><label class="lbl">Aadhaar, last 4 digits *</label><input name="aadhaarLast4" class="inp font-mono" placeholder="1234" required maxlength="4" inputmode="numeric"></div></div>
+        <label class="flex gap-2 text-xs text-slate-300"><input type="checkbox" name="consent" required> I agree to my KYC details being verified for empanelment.</label>
+        <p class="form-err text-xs text-red-400 hidden"></p><button class="btn bg-blue-600 hover:bg-blue-700 w-full py-2.5">Submit eKYC</button></form>`}</div>
+    <div class="card p-5 space-y-3 ${me.hasFace ? 'border-emerald-500/40' : ''}"><div class="font-bold">2. Face registration ${me.hasFace ? '<span class="text-emerald-300 text-sm">✓ done</span>' : ''}</div>
+      <p class="text-xs text-slate-400">Your photo is matched against a live selfie whenever you check in at a branch.</p>
+      ${me.hasFace ? '' : '<button class="btn bg-blue-600 hover:bg-blue-700 w-full py-2.5" onclick="registerFace()">Register my face</button>'}</div></div>`;
+  const form = $('ekyc-form');
+  if (form) form.onsubmit = async e => {
+    e.preventDefault(); const err = form.querySelector('.form-err'); err.classList.add('hidden');
+    try { const fd = new FormData(form); await api('/valuers/me/ekyc', { method: 'POST', body: { pan: fd.get('pan'), aadhaarLast4: fd.get('aadhaarLast4'), consent: !!fd.get('consent') } }); refresh(); }
+    catch (ex) { err.textContent = ex.message; err.classList.remove('hidden'); }
+  };
+}
 async function valuerHeader() {
   const [me, ratings] = await Promise.all([api('/valuers/me'), api('/ratings')]);
   const mine = ratings.find(r => r.sysId === session.id) || {};
@@ -511,9 +735,8 @@ async function valuerHeader() {
   return `<div class="card p-4 flex flex-wrap items-center justify-between gap-3 mb-5">
     <div class="flex items-center gap-3"><span class="w-3 h-3 rounded-full ${me.status === 'available' ? 'bg-emerald-400 animate-pulse' : me.status === 'engaged' ? 'bg-yellow-400' : 'bg-slate-500'}"></span>
       <div><div class="font-bold">${me.status === 'available' ? 'Online · available for requests' : me.status === 'engaged' ? 'On a job' : 'Offline'}</div><div class="text-xs text-slate-400">My rating: ${stars(mine.avgRating)} · ${mine.completed || 0} valuations done</div></div></div>
-    <div class="flex flex-wrap gap-2">${me.hasFace ? '<button class="btn bg-slate-950 border border-emerald-500/40 text-emerald-300" onclick="registerFace()">Face registered ✓ · update</button>' : '<button class="btn bg-blue-600 hover:bg-blue-700" onclick="registerFace()">Register my face</button>'}
-    <button class="btn ${online ? 'bg-slate-800 hover:bg-slate-700' : 'bg-emerald-600 hover:bg-emerald-700'}" ${me.status === 'engaged' ? 'disabled' : ''} onclick="setAvailability('${online ? 'offline' : 'available'}')">${online ? 'Go offline' : 'Go online'}</button></div></div>
-    ${me.hasFace ? '' : '<div class="card p-3 mb-5 border-blue-500/40 text-xs text-blue-200">Register your face once. You will need it to check in at a branch.</div>'}`;
+    <div class="flex flex-wrap gap-2"><button class="btn bg-slate-950 border border-emerald-500/40 text-emerald-300" onclick="registerFace()">Face registered ✓ · update</button>
+    <button class="btn ${online ? 'bg-slate-800 hover:bg-slate-700' : 'bg-emerald-600 hover:bg-emerald-700'}" ${me.status === 'engaged' ? 'disabled' : ''} onclick="setAvailability('${online ? 'offline' : 'available'}')">${online ? 'Go offline' : 'Go online'}</button></div></div>`;
 }
 window.registerFace = async () => {
   const r = await captureFace('Register your face', 'This photo is used to confirm it is you when you check in at a branch.');
@@ -527,6 +750,7 @@ window.checkinReq = async id => {
   refresh();
 };
 window.setAvailability = async s => { try { await api('/valuers/me/status', { method: 'POST', body: { status: s } }); refresh(); } catch (e) { toast('Not changed', e.message, 'rejected'); } };
+let valuerOpen = [];
 async function viewValuerRequests() {
   const [head, list] = await Promise.all([valuerHeader(), api('/bookings')]);
   const open = list.filter(b => ACTIVE.includes(b.status));
@@ -549,16 +773,16 @@ async function viewValuerRequests() {
 }
 window.acceptReq = async id => { try { await api(`/bookings/${id}/accept`, { method: 'POST', body: { etaMins: $('eta-' + id)?.value, trackingMode: $('trk-' + id)?.value } }); refresh(); } catch (e) { toast('Could not accept', e.message, 'rejected'); } };
 window.rejectReq = async id => { try { await api(`/bookings/${id}/reject`, { method: 'POST' }); refresh(); } catch (e) { toast('Could not decline', e.message, 'rejected'); } };
-let valuerOpen = [];
 window.completeReq = id => {
   const b = valuerOpen.find(x => x.bookingId === id) || {};
   openModal('Valuation completed', `<form class="space-y-4">
     <p class="text-xs text-slate-400">Record the assessment for ${esc(b.refId || id)}${b.lan ? ` (LAN <span class="font-mono">${esc(b.lan)}</span>)` : ''}.</p>
     <div class="grid grid-cols-2 gap-3">
       <div><label class="lbl" for="vc-items">No. of items *</label><input id="vc-items" name="items" type="number" min="1" step="1" class="inp" placeholder="e.g. 4" required></div>
+      <div><label class="lbl" for="vc-karat">Karat (optional)</label><input id="vc-karat" name="karat" type="number" min="1" max="24" step="0.5" class="inp" placeholder="e.g. 22"></div>
       <div><label class="lbl" for="vc-gross">Gross weight (g) *</label><input id="vc-gross" name="gross" type="number" min="0.001" step="0.001" class="inp" placeholder="e.g. 52.400" required></div>
       <div><label class="lbl" for="vc-stone">Stone weight (g)</label><input id="vc-stone" name="stone" type="number" min="0" step="0.001" class="inp" value="0"></div>
-      <div><label class="lbl" for="vc-net">Net weight (g)</label><input id="vc-net" class="inp font-semibold text-emerald-300" readonly tabindex="-1" placeholder="Gross minus stone"></div>
+      <div class="col-span-2"><label class="lbl" for="vc-net">Net weight (g)</label><input id="vc-net" class="inp font-semibold text-emerald-300" readonly tabindex="-1" placeholder="Gross minus stone"></div>
     </div>
     <div><label class="lbl" for="vc-amount">Valuation amount (₹) *</label><input id="vc-amount" name="amount" type="number" min="1" step="1" class="inp text-lg font-semibold" placeholder="e.g. 356000" required></div>
     <p class="form-err text-xs text-red-400 hidden"></p>
@@ -566,7 +790,8 @@ window.completeReq = id => {
     async fd => {
       const gross = Number(fd.get('gross')), stone = Number(fd.get('stone') || 0);
       if (!(stone < gross)) throw new Error('Stone weight must be less than the gross weight.');
-      await api(`/bookings/${id}/complete`, { method: 'POST', body: { itemCount: fd.get('items'), grossWeightG: gross, stoneWeightG: stone, valuationAmount: fd.get('amount') } });
+      await api(`/bookings/${id}/complete`, { method: 'POST', body: { itemCount: fd.get('items'), grossWeightG: gross, stoneWeightG: stone, karat: fd.get('karat'), valuationAmount: fd.get('amount') } });
+      toast('Valuation submitted', 'The GLO will close the case.', 'completed');
       refresh();
     });
   const calc = () => { const g = Number($('vc-gross').value), s = Number($('vc-stone').value || 0); $('vc-net').value = g > 0 && s >= 0 && s < g ? String(Math.round((g - s) * 1000) / 1000) : ''; };
@@ -575,23 +800,50 @@ window.completeReq = id => {
 async function viewValuerHistory() {
   const [head, list] = await Promise.all([valuerHeader(), api('/bookings')]);
   const shown = applyDateFilter(list);
-  $('view').innerHTML = head + `<div class="card p-5">${dateFilterBar(shown, list.length)}${table(['Booking', 'Branch', 'LAN · Ref ID', 'Items & weight', 'Status', 'Valuation', 'Rating'], bookingRows(shown, [C.id, C.branch, C.lan, C.goods, C.status, C.value, C.rating]))}</div>`;
+  $('view').innerHTML = head + `<div class="card p-5">${dateFilterBar(shown, list.length, `my-valuations-${session.id}-${ymd(new Date())}.csv`)}${table(['Booking', 'Branch', 'LAN · Ref ID', 'Items & weight', 'Status', 'Valuation', 'Rating'], bookingRows(shown, [C.id, C.branch, C.lan, C.goods, C.status, C.value, C.rating]))}</div>`;
 }
 
 // ---------- Agency ----------
 async function viewAgencyTeam() {
   const [ratings, list] = await Promise.all([api('/ratings'), api('/bookings')]);
-  const rmap = Object.fromEntries(ratings.map(r => [r.sysId, r]));
-  const rows = cache.valuers.map(v => { const r = rmap[v.sysId] || {}; const st = { available: 'text-emerald-300 border-emerald-500/30', engaged: 'text-yellow-300 border-yellow-500/30', offline: 'text-slate-400 border-slate-600' }[v.status] || ''; return `<tr class="border-t border-slate-800"><td><div class="font-semibold">${esc(v.name)}</div><div class="text-[10px] font-mono text-slate-500">${esc(v.sysId)}</div></td><td><span class="pill ${st}">${esc(v.status)}</span></td><td>${stars(r.avgRating)}</td><td>${r.completed || 0}</td><td>${v.rejectionsCount}</td></tr>`; }).join('');
+  const vs = cache.valuers;
   const active = list.filter(b => ACTIVE.includes(b.status)).length;
-  $('view').innerHTML = `<div class="grid grid-cols-2 md:grid-cols-4 gap-4 mb-5">${stat('Valuers', cache.valuers.length)}${stat('Available now', cache.valuers.filter(v => v.status === 'available').length)}${stat('Active jobs', active)}${stat('Completed', list.filter(b => b.status === 'completed').length)}</div>
-  <div class="card p-5"><h2 class="font-bold mb-3">${esc(session.name)} · valuers</h2>${table(['Valuer', 'Status', 'Rating', 'Completed', 'Declines'], rows)}</div>`;
+  const canAdd = cache.settings.approvalMode !== 'ho_only';
+  $('view').innerHTML = `<div class="grid grid-cols-2 md:grid-cols-4 gap-4 mb-5">${stat('Active valuers', vs.filter(v => v.active !== false && v.approval === 'approved').length, `${vs.filter(v => v.approval === 'pending').length} awaiting approval`)}${stat('Available now', vs.filter(v => v.status === 'available' && v.active !== false && v.approval === 'approved').length)}${stat('Active jobs', active)}${stat('Valued', list.filter(b => ['valued', ...CLOSED, 'completed'].includes(b.status)).length)}</div>
+  <div class="card p-5 mb-5"><h2 class="font-bold mb-3">${esc(session.name)} · valuers</h2>${valuerTable(vs, ratings, 'agency')}</div>
+  ${canAdd ? `<div class="grid lg:grid-cols-2 gap-5"><div class="card p-5"><div class="font-bold text-sm mb-1">Add a valuer</div><p class="text-xs text-slate-400 mb-3">New valuers go to head office for approval before branches can see them.</p>${valuerForm(true)}</div>${bulkCard()}</div>`
+    : '<div class="card p-4 text-sm text-slate-400">Your bank adds valuers through head office. Send new valuer details to head office.</div>'}`;
+  wireValuerForm(() => refresh());
 }
 async function viewAgencyBookings() {
   const list = await api('/bookings');
   const shown = applyDateFilter(list);
-  $('view').innerHTML = `<div class="card p-5"><h2 class="font-bold mb-3">Bookings for your valuers</h2>${dateFilterBar(shown, list.length)}${table(['Booking', 'Branch', 'LAN · Ref ID', 'Valuer', 'Items & weight', 'Status', 'Valuation', 'Rating'], bookingRows(shown, [C.id, C.branch, C.lan, C.valuer, C.goods, C.status, C.value, C.rating]))}</div>`;
+  $('view').innerHTML = `<div class="card p-5"><h2 class="font-bold mb-3">Bookings for your valuers</h2>${dateFilterBar(shown, list.length, `${session.id}-bookings-${ymd(new Date())}.csv`)}${table(['Booking', 'Branch', 'LAN · Ref ID', 'Valuer', 'Items & weight', 'Status', 'Valuation', 'Fee', 'Rating'], bookingRows(shown, [C.id, C.branch, C.lan, C.valuer, C.goods, C.status, C.value, C.fee, C.rating]))}</div>`;
 }
+
+// ---------- Billing (HO and agency) ----------
+let billingMonth = '';
+async function viewBilling() {
+  if (!billingMonth) { const d = new Date(); billingMonth = `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}`; }
+  const r = await api('/billing?month=' + billingMonth);
+  const isHo = session.role === 'ho';
+  const header = ['Closed on', 'Reference ID', 'LAN', 'Branch', 'GLO', 'Valuer', 'Agency', 'Outcome', 'Valuation', 'Loan amount', 'Fee'];
+  const rowOf = b => [fmtDate(b.closedAt), b.refId, b.lan, branchName(b.branchCode), b.gloId, valuerName(b.valuerSysId), agencyName(b.agencyId), b.status === 'closed_disbursed' ? 'Disbursed' : 'Not interested', b.valuationAmount, b.loanAmount, b.fee];
+  window.billingCsv = agencyId => { const rows = r.rows.filter(b => agencyId === undefined || (b.agencyId || 'INDEPENDENT') === agencyId); downloadCsv(`${agencyId === undefined ? 'all-agencies' : agencyId}-invoice-${billingMonth}.csv`, header, rows.map(rowOf)); };
+  const total = r.summary.reduce((s, x) => s + x.feeTotal, 0);
+  const summaryRows = r.summary.map(s => { const a = cache.agencies.find(x => x.agencyId === s.agencyId); const key = s.agencyId || 'INDEPENDENT'; return `<tr class="border-t border-slate-800"><td class="font-semibold">${esc(s.agencyId ? agencyName(s.agencyId) : 'Independent valuers')}</td><td>${s.cases}</td><td>${s.disbursed}</td><td>${s.notInterested}</td><td>${inr(s.loanTotal)}</td><td class="font-semibold">${inr(s.feeTotal)}</td>
+    <td class="text-[11px] text-slate-400">${esc(describePayout(s.agencyId ? a && a.payout : cache.settings.independentPayout))}</td><td class="text-right whitespace-nowrap"><button class="btn bg-slate-800 hover:bg-slate-700" onclick="billingCsv('${esc(key)}')">Invoice CSV</button>${isHo && s.agencyId ? ` <button class="btn bg-slate-800 hover:bg-slate-700" onclick="editPayout('${esc(s.agencyId)}')">Payout grid</button>` : ''}</td></tr>`; }).join('');
+  $('view').innerHTML = `<div class="flex flex-wrap items-end gap-3 mb-4"><h2 class="font-bold mr-auto">Billing</h2><div><label class="lbl" for="bill-month">Month</label><input id="bill-month" type="month" class="inp" value="${billingMonth}" onchange="billingMonth = this.value; refresh()"></div>
+    <button class="btn bg-blue-600 hover:bg-blue-700 flex items-center gap-1" onclick="billingCsv()"><i data-lucide="download" class="w-3.5 h-3.5"></i> ${isHo ? 'All cases CSV' : 'Monthly invoice CSV'}</button></div>
+  <div class="grid grid-cols-2 md:grid-cols-4 gap-4 mb-5">${stat('Closed cases', r.rows.length)}${stat('Disbursed', r.rows.filter(b => b.status === 'closed_disbursed').length)}${stat('Loans disbursed', inr(r.rows.reduce((s, b) => s + (b.loanAmount || 0), 0)))}${stat(isHo ? 'Payable to valuers' : 'Your fees', inr(total))}</div>
+  ${isHo ? `<div class="card p-5 mb-5"><h3 class="font-bold text-sm mb-3">By agency</h3>${table(['Agency', 'Cases', 'Disbursed', 'Not interested', 'Loans', 'Fees', 'Payout grid', ''], summaryRows || '<tr><td colspan="8" class="text-center text-slate-500 italic py-6">No closed cases this month.</td></tr>')}${cache.agencies.length ? `<p class="text-[11px] text-slate-500 mt-3">Payout grids: ${cache.agencies.map(a => `<button class="underline" onclick="editPayout('${esc(a.agencyId)}')">${esc(a.agencyName)}</button>`).join(' · ')} · <button class="underline" onclick="showSub('settings')">Independent valuers</button></p>` : ''}</div>` : `<div class="card p-4 mb-5 text-xs text-slate-400">Your payout grid: ${esc(describePayout((cache.agencies.find(a => a.agencyId === session.id) || {}).payout))}</div>`}
+  <div class="card p-5"><h3 class="font-bold text-sm mb-3">Cases closed in ${esc(new Date(billingMonth + '-01T00:00').toLocaleDateString('en-IN', { month: 'long', year: 'numeric' }))}</h3>${table(['Closed', 'LAN · Ref ID', 'Branch', 'Valuer', 'Outcome', 'Valuation', 'Loan', 'Fee'], r.rows.map(b => `<tr class="border-t border-slate-800"><td>${time(b.closedAt)}</td><td>${C.lan(b)}</td><td>${esc(branchName(b.branchCode))}</td><td>${C.valuer(b)}</td><td>${pill(b.status)}</td><td>${inr(b.valuationAmount)}</td><td>${C.loan(b)}</td><td class="font-semibold">${inr(b.fee)}</td></tr>`).join('') || '<tr><td colspan="8" class="text-center text-slate-500 italic py-6">No closed cases this month.</td></tr>')}</div>`;
+}
+window.editPayout = agencyId => {
+  const a = cache.agencies.find(x => x.agencyId === agencyId); if (!a) return;
+  openModal(`Payout grid: ${a.agencyName}`, `<form class="space-y-3">${payoutFields(a.payout || {})}<p class="text-[11px] text-slate-500">Changes apply to cases closed from now on.</p><p class="form-err text-xs text-red-400 hidden"></p><button type="submit" class="btn w-full bg-blue-600 hover:bg-blue-700 py-2.5">Save payout grid</button></form>`,
+    async fd => { await api(`/agencies/${encodeURIComponent(agencyId)}/payout`, { method: 'PUT', body: readPayout(fd) }); toast('Saved', 'Payout grid updated.', 'completed'); refresh(); });
+};
 
 // ---------- HO ----------
 async function viewHoOverview() {
@@ -599,42 +851,114 @@ async function viewHoOverview() {
   const by = s => list.filter(b => b.status === s).length;
   const responded = list.filter(b => b.respondedAt);
   const avgResp = responded.length ? Math.round(responded.reduce((s, b) => s + (new Date(b.respondedAt) - new Date(b.requestedAt)), 0) / responded.length / 1000) : null;
-  const done = list.filter(b => b.completedAt);
-  const avgTat = done.length ? Math.round(done.reduce((s, b) => s + (new Date(b.completedAt) - new Date(b.requestedAt)), 0) / done.length / 60000) : null;
-  const total = done.reduce((s, b) => s + (b.valuationAmount || 0), 0);
+  const valued = list.filter(b => b.valuationAmount);
+  const total = valued.reduce((s, b) => s + (b.valuationAmount || 0), 0);
   $('view').innerHTML = `<div class="flex justify-between items-center mb-4"><h2 class="font-bold">Network overview</h2><button class="btn bg-red-600/20 text-red-300 border border-red-500/30 hover:bg-red-600/30" onclick="resetDemo()">Reset demo data</button></div>
-  <div class="grid grid-cols-2 md:grid-cols-4 gap-4 mb-5">${stat('Branches', cache.branches.length, `${cache.glos.length} GLOs`)}${stat('Valuers', cache.valuers.length, `${cache.valuers.filter(v => v.status === 'available').length} available now`)}${stat('Agencies', cache.agencies.length, `${cache.valuers.filter(v => !v.agencyId).length} independent valuers`)}${stat('Value assessed', inr(total), `${done.length} completed valuations`)}</div>
-  <div class="grid grid-cols-2 md:grid-cols-4 gap-4 mb-5">${stat('Awaiting valuer', by('requested'))}${stat('En route / on site', by('accepted') + by('arrived'), `${by('in_progress')} valuations in progress`)}${stat('Avg response time', avgResp == null ? '—' : avgResp + ' s', 'request to accept/decline')}${stat('Avg turnaround', avgTat == null ? '—' : avgTat + ' min', 'request to valuation completed')}</div>
+  <div class="grid grid-cols-2 md:grid-cols-4 gap-4 mb-5">${stat('Branches', cache.branches.length, `${cache.glos.length} GLOs`)}${stat('Valuers', cache.valuers.filter(v => v.active !== false && v.approval === 'approved').length, `${cache.valuers.filter(v => v.status === 'available' && v.active !== false && v.approval === 'approved').length} available now`)}${stat('Agencies', cache.agencies.length, `${cache.valuers.filter(v => !v.agencyId).length} independent valuers`)}${stat('Value assessed', inr(total), `${valued.length} valuations`)}</div>
+  <div class="grid grid-cols-2 md:grid-cols-4 gap-4 mb-5">${stat('Awaiting valuer', by('requested'), `${by('accepted') + by('arrived')} en route / on site`)}${stat('Avg response time', avgResp == null ? '—' : avgResp + ' s', 'request to accept/decline')}${stat('Avg time to arrive', mins(avgMs(list, 'requestedAt', 'arrivedAt')), 'request to face check-in')}${stat('Avg valuation time', mins(avgMs(list, 'startedAt', 'valuedAt')), 'check-in confirmed to valued')}</div>
+  <div class="grid grid-cols-2 md:grid-cols-4 gap-4 mb-5">${stat('Avg valuation to closure', mins(avgMs(list, 'valuedAt', 'closedAt')), 'valued to case closed')}${stat('Avg total turnaround', mins(avgMs(list, 'requestedAt', 'closedAt')), 'request to case closed')}${stat('Waiting for closure', by('valued'), 'valued, not yet closed')}${stat('Disbursed', by('closed_disbursed'), `${by('closed_not_interested')} not interested`)}</div>
   <div class="card p-3 mb-5"><div class="flex justify-between text-xs text-slate-400 mb-2 px-1"><span>Live network map · ${esc(cache.branches[0]?.city || '')}</span><span><span style="color:#10b981">●</span> available <span style="color:#eab308">●</span> on a job <span style="color:#22d3ee">●</span> en route <span style="color:#64748b">●</span> offline</span></div><div id="ho-map" class="h-96 rounded-lg overflow-hidden"></div></div>
   <div class="card p-5"><h3 class="font-bold mb-3 text-sm">Latest bookings</h3>${table(['Booking', 'Branch', 'LAN · Ref ID', 'Valuer', 'Status', 'Valuation'], bookingRows(list.slice(0, 8), [C.id, C.branch, C.lan, C.valuer, C.status, C.value]))}</div>`;
   if (!cache.branches.length) return;
   const map = makeMap($('ho-map'), [cache.branches[0].location.coordinates[1], cache.branches[0].location.coordinates[0]], 12);
-  const pts = [];
-  cache.branches.forEach(b => { const [lng, lat] = b.location.coordinates; pts.push([lat, lng]); L.marker([lat, lng], { icon: bankIcon() }).addTo(map).bindTooltip(esc(b.branchName)); });
+  const branchPts = [];
+  cache.branches.forEach(b => { const [lng, lat] = b.location.coordinates; branchPts.push([lat, lng]); L.marker([lat, lng], { icon: bankIcon() }).addTo(map).bindTooltip(esc(b.branchName)); });
   const markers = {};
-  cache.valuers.forEach(v => { if (v.lat == null) return; pts.push([v.lat, v.lng]); markers[v.sysId] = L.marker([v.lat, v.lng], { icon: dot(STATUS_COLOR[v.status] || '#64748b', 11) }).addTo(map).bindTooltip(`${esc(v.name)} · ${esc(agencyName(v.agencyId))}`); });
-  if (pts.length) map.fitBounds(L.latLngBounds(pts).pad(0.05));
+  cache.valuers.filter(v => v.active !== false && v.approval === 'approved').forEach(v => { if (v.lat == null) return; markers[v.sysId] = L.marker([v.lat, v.lng], { icon: dot(STATUS_COLOR[v.status] || '#64748b', 11) }).addTo(map).bindTooltip(`${esc(v.name)} · ${esc(agencyName(v.agencyId))}`); });
+  if (branchPts.length) map.fitBounds(L.latLngBounds(branchPts).pad(0.25)); // open zoomed into the branch city
   const enRoute = list.filter(b => b.status === 'accepted');
   const tick = () => enRoute.forEach(async b => { const t = await api(`/bookings/${b.bookingId}/track`).catch(() => null); const mk = markers[b.valuerSysId]; if (t && mk) { mk.setLatLng([t.valuer.lat, t.valuer.lng]); mk.setIcon(dot('#22d3ee', 14)); } });
   if (enRoute.length) { tick(); trackTimers.push(setInterval(tick, 3000)); }
 }
-window.resetDemo = () => openModal('Reset demo data?', `<form class="space-y-3"><p class="text-sm text-slate-300">This deletes all branches, users, valuers, bookings and ratings, and recreates the demo set: 5 branches, 10 GLOs, 3 agencies, 20 valuers. All passwords become demo123. This cannot be undone.</p><p class="form-err text-xs text-red-400 hidden"></p><button type="submit" class="btn w-full bg-red-600 hover:bg-red-700 py-2.5">Delete everything and reset</button></form>`,
+window.resetDemo = () => openModal('Reset demo data?', `<form class="space-y-3"><p class="text-sm text-slate-300">This deletes all branches, users, valuers, bookings, ratings and settings, and recreates the demo set: 5 branches, 10 GLOs, 3 agencies, 20 valuers. All passwords become demo123. This cannot be undone.</p><p class="form-err text-xs text-red-400 hidden"></p><button type="submit" class="btn w-full bg-red-600 hover:bg-red-700 py-2.5">Delete everything and reset</button></form>`,
   async () => { await api('/admin/reset-demo', { method: 'POST' }); toast('Demo data reset', '5 branches, 10 GLOs, 3 agencies and 20 valuers created.', 'completed'); refresh(); });
 async function viewHoBookings() {
   const list = await api('/bookings');
   const shown = applyDateFilter(list);
-  $('view').innerHTML = `<div class="card p-5"><h2 class="font-bold mb-3">All bookings</h2>${dateFilterBar(shown, list.length)}${table(['Booking', 'Branch', 'GLO', 'LAN · Ref ID', 'Valuer', 'Items & weight', 'Status', 'Valuation', 'Rating'], bookingRows(shown, [C.id, C.branch, b => `${esc(b.gloName || b.gloId)}<div class="text-[10px] font-mono text-slate-500">${esc(b.gloId)}</div>`, C.lan, C.valuer, C.goods, C.status, C.value, C.rating]))}</div>`;
+  $('view').innerHTML = `<div class="card p-5"><h2 class="font-bold mb-3">All bookings</h2>${dateFilterBar(shown, list.length, `all-bookings-${ymd(new Date())}.csv`)}${table(['Booking', 'Branch', 'GLO', 'LAN · Ref ID', 'Valuer', 'Items & weight', 'Status', 'Valuation', 'Loan', 'Fee', 'Rating'], bookingRows(shown, [C.id, C.branch, C.glo, C.lan, C.valuer, C.goods, C.status, C.value, C.loan, C.fee, C.rating]))}</div>`;
 }
 async function viewCompliance() {
-  const ratings = await api('/ratings');
-  const flagged = ratings.filter(r => r.rejectionsCount > 0).sort((a, b) => b.rejectionsCount - a.rejectionsCount);
+  const [a, b] = dateRange(dateFilter);
+  const qs = new URLSearchParams(Object.assign({}, a ? { from: a.toISOString() } : {}, b ? { to: b.toISOString() } : {})).toString();
+  const [risk, ratings] = await Promise.all([api('/risk' + (qs ? '?' + qs : '')), api('/ratings')]);
+  const max = risk.maxValuerSharePct;
+  const flaggedCount = risk.concentration.reduce((n, br) => n + br.valuers.filter(v => v.sharePct > max).length, 0);
+  const conc = risk.concentration.map(br => `<div class="p-3 rounded-lg bg-slate-950 border border-slate-800"><div class="flex justify-between text-xs mb-2"><span class="font-semibold">${esc(branchName(br.branchCode))}</span><span class="text-slate-400">${br.total} cases</span></div>
+    ${br.valuers.map(v => `<div class="flex items-center gap-2 text-[11px] mb-1"><span class="w-32 truncate">${esc(valuerName(v.sysId))}</span><div class="flex-1 h-2 rounded bg-slate-800"><div class="h-2 rounded ${v.sharePct > max ? 'bg-red-500' : 'bg-blue-500'}" style="width:${Math.min(100, v.sharePct)}%"></div></div><span class="w-20 text-right ${v.sharePct > max ? 'text-red-300 font-bold' : 'text-slate-400'}">${v.sharePct}% · ${v.cases}</span></div>`).join('')}</div>`).join('') || '<p class="text-slate-500 italic text-xs">No bookings in this period.</p>';
+  const skippedRows = risk.skipped.map(s => `<tr class="border-t border-slate-800"><td>${time(s.requestedAt)}<div class="text-[10px] font-mono text-slate-500">${esc(s.refId)}</div></td><td>${esc(branchName(s.branchCode))}</td><td>${esc(s.gloId)}</td><td>${esc(valuerName(s.valuerSysId))} <span class="text-slate-500">(${s.distanceKm} km)</span></td><td>${esc(valuerName(s.nearestValuerSysId))} <span class="text-slate-500">(${s.nearestDistanceKm} km)</span></td><td class="text-red-300 font-semibold">#${s.pickedRank}</td></tr>`).join('');
+  const flagged = ratings.filter(r => r.rejectionsCount > 0).sort((x, y) => y.rejectionsCount - x.rejectionsCount);
   const blocked = cache.valuers.filter(v => v.blacklistedBranchCodes?.length);
-  $('view').innerHTML = `<div class="grid lg:grid-cols-3 gap-5">
+  $('view').innerHTML = `${dateFilterBar([], 0, null, false)}
+  <div class="grid grid-cols-2 md:grid-cols-4 gap-4 mb-5">${stat('Nearest valuer picked', risk.nearestPickedPct == null ? '—' : risk.nearestPickedPct + '%', `${risk.rankedCount} bookings checked`)}${stat('Nearest skipped', risk.skipped.length, 'GLO picked someone further away')}${stat('Concentration flags', flaggedCount, `valuers above ${max}% of a branch's cases`)}${stat('Blocked valuer–branch pairs', blocked.reduce((n, v) => n + v.blacklistedBranchCodes.length, 0), '3+ declines')}</div>
+  <div class="grid lg:grid-cols-2 gap-5 mb-5">
+    <div class="card p-4"><h3 class="font-bold text-sm mb-1">Valuer concentration by branch</h3><p class="text-[11px] text-slate-500 mb-3">Share of each branch's cases handled by each valuer. Red is above the ${max}% limit set in Onboarding, Settings.</p><div class="space-y-3 max-h-[480px] overflow-y-auto">${conc}</div></div>
+    <div class="card p-4"><h3 class="font-bold text-sm mb-1">Bookings where the nearest valuer was skipped</h3><p class="text-[11px] text-slate-500 mb-3">Manual selection is allowed; this shows when the GLO picked someone other than the nearest available valuer.</p>${table(['When', 'Branch', 'GLO', 'Picked', 'Nearest available', 'Rank'], skippedRows || '<tr><td colspan="6" class="text-center text-slate-500 italic py-6">None in this period.</td></tr>')}</div></div>
+  <div class="grid lg:grid-cols-3 gap-5">
     <div class="card p-4"><h3 class="font-bold text-sm mb-1">Declines by valuer</h3><p class="text-[11px] text-slate-500 mb-3">3 or more declines blocks the valuer for that branch.</p><div class="space-y-1.5 text-xs">${flagged.map(r => `<div class="flex justify-between p-2 rounded bg-slate-950 border ${r.rejectionsCount >= 3 ? 'border-red-500/40 text-red-300' : 'border-slate-800'}"><span>${esc(r.name)} <span class="font-mono text-slate-500">${esc(r.sysId)}</span></span><span class="font-bold">${r.rejectionsCount}</span></div>`).join('') || '<p class="text-slate-500 italic">No declines yet.</p>'}</div></div>
     <div class="card p-4"><h3 class="font-bold text-sm mb-3">Blocked valuer–branch pairs</h3><div class="space-y-1.5 text-xs">${blocked.map(v => `<div class="p-2 rounded bg-slate-950 border border-red-500/30"><div class="font-semibold">${esc(v.name)}</div><div class="text-slate-400">${v.blacklistedBranchCodes.map(c => esc(branchName(c))).join(', ')}</div></div>`).join('') || '<p class="text-slate-500 italic">None.</p>'}</div></div>
     <div class="card p-4"><h3 class="font-bold text-sm mb-3">Valuer ratings</h3><div class="space-y-1.5 text-xs max-h-[420px] overflow-y-auto">${ratings.map(r => `<div class="flex justify-between items-center p-2 rounded bg-slate-950 border border-slate-800"><span>${esc(r.name)}<div class="text-[10px] text-slate-500">${esc(agencyName(r.agencyId))}</div></span><span class="text-right">${stars(r.avgRating)}<div class="text-[10px] text-slate-500">${r.ratingCount} ratings</div></span></div>`).join('')}</div></div>
   </div>`;
 }
+
+// ---------- Onboarding (HO only) ----------
+let hoSub = 'branches';
+window.showSub = s => { hoSub = s; if (currentTab !== 'onboarding') showTab('onboarding'); else refresh(); };
+function subList(title, items) { return `<div class="card p-4"><div class="text-[11px] text-slate-400 mb-2">${title} (${items.length})</div><div class="space-y-1 max-h-[560px] overflow-y-auto text-xs">${items.join('') || '<p class="text-slate-500 italic">None yet.</p>'}</div></div>`; }
+function wireSimpleForm(id, path, build, done) {
+  const form = $(id); if (!form) return;
+  form.onsubmit = async e => {
+    e.preventDefault(); const err = form.querySelector('.form-err'); err.classList.add('hidden');
+    const btn = form.querySelector('button:not([type=button])'); btn.disabled = true;
+    try { const body = await build(new FormData(form), form); const r = await api(path, { method: 'POST', body }); toast('Saved', done(r), 'completed'); refresh(); }
+    catch (ex) { err.textContent = ex.message; err.classList.remove('hidden'); btn.disabled = false; }
+  };
+}
+async function viewOnboarding() {
+  const pending = cache.valuers.filter(v => v.approval === 'pending');
+  const subs = [['branches', 'Branches'], ['glos', 'GLOs'], ['agencies', 'Agencies'], ['valuers', 'Valuers'], ['approvals', `Approvals${pending.length ? ` (${pending.length})` : ''}`], ['bulk', 'Bulk upload'], ['settings', 'Settings']];
+  const nav = `<div class="flex flex-wrap gap-1 bg-slate-950 p-1 rounded-xl border border-slate-800 text-xs mb-5 w-fit">${subs.map(([k, l]) => `<button class="btn ${hoSub === k ? 'tab-on' : 'text-slate-400 hover:text-white'} ${k === 'approvals' && pending.length ? 'text-amber-300' : ''}" onclick="showSub('${k}')">${l}</button>`).join('')}</div>`;
+  const s = cache.settings;
+  let body = '';
+  if (hoSub === 'branches') body = `<div class="grid lg:grid-cols-2 gap-5"><form id="branch-form" class="card p-5 space-y-2.5"><div class="font-bold text-sm">Add a branch</div>
+      <div class="grid sm:grid-cols-2 gap-2.5">${f('branchCode', 'Branch code', 'DEMO0006', true)}${f('branchName', 'Branch name', 'HSR Layout Branch', true)}${f('locality', 'Locality', 'HSR Layout')}${f('city', 'City', 'Bengaluru', true)}${f('geofenceRadiusThreshold', 'Geofence radius (m)', '50')}${f('operatingHoursWindow', 'Operating hours', '09:30 AM - 04:30 PM')}</div>
+      ${addressBlock('address', 'Branch address', 'e.g. 27th Main, HSR Layout Sector 1, Bengaluru')}
+      <p class="form-err text-xs text-red-400 hidden"></p><button class="btn w-full bg-blue-600 hover:bg-blue-700 py-2.5">Add branch</button></form>
+    ${subList('Branches', cache.branches.map(b => `<div class="flex justify-between p-2 rounded bg-slate-950 border border-slate-800"><span>${esc(b.branchName)}<div class="text-[10px] text-slate-500">${esc(b.locality || '')} ${esc(b.city || '')}</div></span><span class="font-mono text-slate-500">${esc(b.branchCode)}</span></div>`))}</div>`;
+  if (hoSub === 'glos') body = `<div class="grid lg:grid-cols-2 gap-5"><form id="glo-form" class="card p-5 space-y-2.5"><div class="font-bold text-sm">Add a GLO</div>
+      <div class="grid sm:grid-cols-2 gap-2.5">${f('employeeId', 'Employee ID', 'GLO111', true)}${f('fullName', 'Full name', '', true)}${f('contactMobile', 'Mobile')}${f('email', 'Email', '', false, 'email')}
+      <div><label class="lbl">Role</label><select name="roleDesignation" class="inp"><option>Primary GLO</option><option>Backup GLO</option><option>Branch Manager</option></select></div><div><label class="lbl">Branch *</label><select name="allocatedBranchCode" class="inp">${cache.branches.map(b => `<option value="${esc(b.branchCode)}">${esc(b.branchName)} (${esc(b.branchCode)})</option>`).join('')}</select></div></div>
+      <p class="form-err text-xs text-red-400 hidden"></p><button class="btn w-full bg-blue-600 hover:bg-blue-700 py-2.5">Add GLO</button><p class="text-[11px] text-slate-500">Logs in with the password <span class="font-mono">demo123</span>.</p></form>
+    ${subList('GLOs', cache.glos.map(g => `<div class="flex justify-between p-2 rounded bg-slate-950 border border-slate-800"><span>${esc(g.fullName)}<div class="text-[10px] text-slate-500">${esc(g.roleDesignation || '')}</div></span><span class="font-mono text-slate-500">${esc(g.employeeId)} · ${esc(branchName(g.allocatedBranchCode))}</span></div>`))}</div>`;
+  if (hoSub === 'agencies') body = `<div class="grid lg:grid-cols-2 gap-5"><form id="agency-form" class="card p-5 space-y-2.5"><div class="font-bold text-sm">Add a valuer agency</div>
+      <div class="grid sm:grid-cols-2 gap-2.5">${f('agencyId', 'Agency ID (leave blank to auto-generate)', `${s.agencyIdPrefix}04`)}${f('agencyName', 'Agency name', '', true)}${f('gstin', 'GSTIN', '29ABCDE1234F1Z5')}${f('pan', 'PAN', 'ABCDE1234F')}${f('officerName', 'Nodal officer name')}${f('contactMobile', 'Nodal officer mobile')}${f('email', 'Nodal officer email', '', false, 'email')}${f('cities', 'Cities / areas served, comma separated', 'Bengaluru')}</div>
+      <div><label class="lbl">Address</label><textarea name="address" data-keep rows="2" class="inp"></textarea></div>
+      ${payoutFields({})}${fileIn('agreementDoc', 'Agreement (PDF or image, up to 2 MB)')}
+      <p class="form-err text-xs text-red-400 hidden"></p><button class="btn w-full bg-blue-600 hover:bg-blue-700 py-2.5">Add agency</button><p class="text-[11px] text-slate-500">The agency logs in with its ID and the password <span class="font-mono">demo123</span>.</p></form>
+    ${subList('Agencies', cache.agencies.map(a => `<div class="p-2 rounded bg-slate-950 border border-slate-800 space-y-1"><div class="flex justify-between"><span class="font-semibold">${esc(a.agencyName)}</span><span class="font-mono text-slate-500">${esc(a.agencyId)}</span></div>
+      <div class="text-[10px] text-slate-400">GSTIN ${esc(a.gstin || '—')} · PAN ${esc(a.pan || '—')} · ${esc(a.officerName || '')} ${esc(a.contactMobile || '')}</div><div class="text-[10px] text-slate-400">Serves: ${esc((a.cities || []).join(', ') || 'Any')} · ${cache.valuers.filter(v => v.agencyId === a.agencyId).length} valuers</div>
+      <div class="text-[10px] text-slate-400">${esc(describePayout(a.payout))} · <button class="underline" onclick="editPayout('${esc(a.agencyId)}')">Edit payout grid</button>${a.hasAgreement ? ` · <button class="underline text-blue-300" onclick="openDoc('agency','${esc(a.agencyId)}','agreementDoc','Agreement: ${esc(a.agencyName)}')">Agreement</button>` : ''}</div></div>`))}</div>`;
+  if (hoSub === 'valuers') { const ratings = await api('/ratings'); body = `<div class="card p-5 mb-5"><div class="font-bold text-sm mb-3">All valuers</div>${valuerTable(cache.valuers, ratings, 'ho')}</div><div class="card p-5 max-w-3xl"><div class="font-bold text-sm mb-3">Add a valuer</div>${valuerForm(false)}</div>`; }
+  if (hoSub === 'approvals') body = `<div class="card p-5"><div class="font-bold text-sm mb-1">Valuers waiting for approval</div><p class="text-xs text-slate-400 mb-4">Added by agencies. Check the KYC copy and authority letter, then approve or reject.</p>
+    <div class="space-y-3">${pending.map(v => `<div class="p-3 rounded-lg bg-slate-950 border border-amber-500/30 flex flex-wrap justify-between gap-3"><div class="text-xs space-y-1"><div class="font-semibold text-sm">${esc(v.name)} <span class="font-mono text-slate-500">${esc(v.sysId)}</span></div>
+      <div class="text-slate-400">${esc(agencyName(v.agencyId))} · ${esc(v.contactMobile || '')} · added by ${esc(v.addedBy || '')}</div><div class="text-slate-400">KYC: ${esc(v.kycIdType || '')} ${esc(v.kycIdNumber || '')} · ${docLinks(v)}</div><div class="text-slate-400">Base: ${esc(v.baseAddress || `${v.lat}, ${v.lng}`)} · Serves: ${esc(mappingText(v))}</div></div>
+      <div class="flex gap-2 items-start"><button class="btn bg-emerald-600 hover:bg-emerald-700" onclick="approveValuer('${esc(v.sysId)}')">Approve</button><button class="btn bg-red-600/20 text-red-300 border border-red-500/30" onclick="rejectValuer('${esc(v.sysId)}')">Reject</button></div></div>`).join('') || '<p class="text-slate-500 italic text-sm">Nothing waiting. New valuers added by agencies appear here.</p>'}</div></div>`;
+  if (hoSub === 'bulk') body = `<div class="max-w-4xl">${bulkCard()}</div>`;
+  if (hoSub === 'settings') body = `<form id="settings-form" class="card p-5 space-y-4 max-w-2xl"><div class="font-bold text-sm">Bank settings</div>
+    <div><label class="lbl">Who adds new valuers</label><div class="space-y-1 text-sm"><label class="flex gap-2"><input type="radio" name="approvalMode" value="agency_with_ho_approval" ${s.approvalMode !== 'ho_only' ? 'checked' : ''}> Agencies add valuers, head office approves (maker-checker)</label><label class="flex gap-2"><input type="radio" name="approvalMode" value="ho_only" ${s.approvalMode === 'ho_only' ? 'checked' : ''}> Only head office adds valuers</label></div></div>
+    <div class="grid sm:grid-cols-3 gap-3"><div><label class="lbl">Risk flag: max share of a branch's cases per valuer (%)</label><input name="maxValuerSharePct" data-keep type="number" min="1" max="100" class="inp" value="${esc(s.maxValuerSharePct)}"></div><div><label class="lbl">Valuer ID prefix</label><input name="valuerIdPrefix" data-keep class="inp" value="${esc(s.valuerIdPrefix)}"></div><div><label class="lbl">Agency ID prefix</label><input name="agencyIdPrefix" data-keep class="inp" value="${esc(s.agencyIdPrefix)}"></div></div>
+    <div><div class="text-[11px] text-slate-400 mb-1">Independent valuers are paid using this grid:</div>${payoutFields(s.independentPayout || {})}</div>
+    <p class="form-err text-xs text-red-400 hidden"></p><button class="btn bg-blue-600 hover:bg-blue-700 py-2.5 px-6">Save settings</button></form>`;
+  $('view').innerHTML = nav + body;
+  wireSimpleForm('branch-form', '/branches', fd => { const lat = Number(fd.get('lat')), lng = Number(fd.get('lng')); if (!lat || !lng) throw new Error('Press Locate or enter latitude and longitude.'); const d = Object.fromEntries(fd); delete d.lat; delete d.lng; d.location = { type: 'Point', coordinates: [lng, lat] }; return d; }, r => `${r.branchName} added.`);
+  wireSimpleForm('glo-form', '/glos', fd => Object.fromEntries(fd), r => `${r.fullName} (${r.employeeId}) added.`);
+  wireSimpleForm('agency-form', '/agencies', async (fd, form) => { const d = Object.fromEntries([...fd.entries()].filter(([k, v]) => typeof v === 'string' && !k.startsWith('payout.'))); d.payout = readPayout(fd); d.agreementDoc = await readFile(form.agreementDoc.files[0], 'Agreement'); d.agreementName = form.agreementDoc.files[0]?.name; return d; }, r => `${r.agencyName} (${r.agencyId}) added.`);
+  wireValuerForm(() => refresh());
+  const sf = $('settings-form');
+  if (sf) sf.onsubmit = async e => { e.preventDefault(); const err = sf.querySelector('.form-err'); err.classList.add('hidden'); try { const fd = new FormData(sf); await api('/settings', { method: 'PUT', body: { approvalMode: fd.get('approvalMode'), maxValuerSharePct: fd.get('maxValuerSharePct'), valuerIdPrefix: fd.get('valuerIdPrefix'), agencyIdPrefix: fd.get('agencyIdPrefix'), independentPayout: readPayout(fd) } }); toast('Saved', 'Settings updated.', 'completed'); refresh(); } catch (ex) { err.textContent = ex.message; err.classList.remove('hidden'); } };
+}
+window.approveValuer = async id => { try { await api(`/valuers/${encodeURIComponent(id)}/approve`, { method: 'POST' }); toast('Approved', `${valuerName(id)} is now visible to branches.`, 'approved'); refresh(); } catch (e) { toast('Not approved', e.message, 'rejected'); } };
+window.rejectValuer = id => openModal('Reject valuer', `<form class="space-y-3"><div><label class="lbl">Reason (sent to the agency)</label><input name="reason" class="inp" placeholder="e.g. KYC copy unclear" required></div><p class="form-err text-xs text-red-400 hidden"></p><button type="submit" class="btn w-full bg-red-600 hover:bg-red-700 py-2.5">Reject</button></form>`,
+  async fd => { await api(`/valuers/${encodeURIComponent(id)}/reject`, { method: 'POST', body: { reason: fd.get('reason') } }); refresh(); });
 
 // ---------- boot ----------
 renderRolePicker();
