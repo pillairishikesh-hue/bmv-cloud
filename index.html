@@ -101,12 +101,18 @@ const STATUS = {
   valued: ['Valued · close case', 'text-orange-300 border-orange-500/30 bg-orange-500/10'],
   closed_disbursed: ['Closed · disbursed', 'text-emerald-300 border-emerald-500/30 bg-emerald-500/10'],
   closed_not_interested: ['Closed · not interested', 'text-slate-300 border-slate-500/40 bg-slate-500/10'],
+  closed_rejected: ['Closed · rejected', 'text-rose-300 border-rose-500/30 bg-rose-500/10'],
+  cancelled_by_valuer: ['Cancelled by valuer', 'text-red-300 border-red-500/30 bg-red-500/10'],
+  cancelled_by_glo: ['Cancelled by branch', 'text-slate-400 border-slate-600 bg-slate-500/10'],
   completed: ['Valuation completed', 'text-emerald-300 border-emerald-500/30 bg-emerald-500/10'],
   rejected: ['Declined by valuer', 'text-red-300 border-red-500/30 bg-red-500/10']
 };
-const EVENT_ICON = { requested: ['bell-ring', 'text-amber-300'], sent: ['send', 'text-blue-300'], accepted: ['check-circle', 'text-emerald-300'], rejected: ['x-circle', 'text-red-300'], completed: ['badge-check', 'text-emerald-300'], rated: ['star', 'text-amber-300'], arrived: ['scan-face', 'text-purple-300'], face_failed: ['shield-alert', 'text-red-300'], started: ['play-circle', 'text-yellow-300'], closed: ['circle-check-big', 'text-emerald-300'], approval: ['user-check', 'text-amber-300'], approved: ['user-check', 'text-emerald-300'], disengaged: ['user-x', 'text-red-300'] };
+const EVENT_ICON = { requested: ['bell-ring', 'text-amber-300'], sent: ['send', 'text-blue-300'], accepted: ['check-circle', 'text-emerald-300'], rejected: ['x-circle', 'text-red-300'], completed: ['badge-check', 'text-emerald-300'], rated: ['star', 'text-amber-300'], arrived: ['scan-face', 'text-purple-300'], face_failed: ['shield-alert', 'text-red-300'], started: ['play-circle', 'text-yellow-300'], closed: ['circle-check-big', 'text-emerald-300'], approval: ['user-check', 'text-amber-300'], approved: ['user-check', 'text-emerald-300'], disengaged: ['user-x', 'text-red-300'], cancelled: ['ban', 'text-red-300'], late: ['clock-alert', 'text-amber-300'] };
 const ACTIVE = ['requested', 'accepted', 'arrived', 'in_progress'];
-const CLOSED = ['closed_disbursed', 'closed_not_interested'];
+const CLOSED = ['closed_disbursed', 'closed_not_interested', 'closed_rejected'];
+const CANCELLED = ['cancelled_by_valuer', 'cancelled_by_glo'];
+const STONE_TYPES = ['None', 'Diamond', 'Ruby', 'Emerald', 'Sapphire', 'Pearl', 'Coral', 'Other'];
+const OUTCOME = { closed_disbursed: 'Disbursed', closed_not_interested: 'Not interested', closed_rejected: 'Rejected by bank' };
 const KYC_TYPES = ['Aadhaar', 'PAN', 'Voter ID', 'Driving licence', 'Passport'];
 
 let session = null, token = null, currentTab = null, lastEventAt = null, pollTimer = null, loginRole = 'glo';
@@ -176,7 +182,8 @@ const bankIcon = () => L.divIcon({ className: '', html: '<div style="width:22px;
 const STATUS_COLOR = { available: '#10b981', engaged: '#eab308', offline: '#64748b' };
 const fmtDist = m => m >= 1000 ? (m / 1000).toFixed(1) + ' km' : m + ' m';
 function trackText(t) {
-  if (t.status === 'accepted') return t.insideGeofence ? '<span class="text-emerald-300 font-semibold">At the branch · ready to check in</span>' : `<span class="text-cyan-300 font-semibold">${fmtDist(t.distanceM)} from branch</span>${t.remainingMins != null ? ` · about ${t.remainingMins} min away` : ''}${t.trackingMode === 'gps' ? ' · live GPS' : ' · demo drive'}`;
+  const late = t.overdueMins != null ? ` · <span class="text-amber-300 font-semibold">running ${t.overdueMins} min past the promised time</span>` : '';
+  if (t.status === 'accepted') return (t.insideGeofence ? '<span class="text-emerald-300 font-semibold">At the branch · ready to check in</span>' : `<span class="text-cyan-300 font-semibold">${fmtDist(t.distanceM)} from branch</span>${t.remainingMins != null ? ` · about ${t.remainingMins} min away` : ''}${t.trackingMode === 'gps' ? ' · live GPS' : ' · demo drive'}`) + late;
   if (t.status === 'arrived') return '<span class="text-purple-300 font-semibold">Checked in at the branch</span>';
   return esc(STATUS[t.status] ? STATUS[t.status][0] : t.status);
 }
@@ -303,8 +310,9 @@ window.exportCurrent = () => { if (currentExport) downloadCsv(currentExport.name
 const fmtDate = d => d ? new Date(d).toLocaleString('en-IN', { day: '2-digit', month: 'short', year: 'numeric', hour: '2-digit', minute: '2-digit' }) : '';
 const mins = ms => ms == null || isNaN(ms) ? '—' : ms < 3600000 ? Math.round(ms / 60000) + ' min' : (ms / 3600000).toFixed(1) + ' h';
 const avgMs = (list, a, b) => { const xs = list.filter(x => x[a] && x[b]).map(x => new Date(x[b]) - new Date(x[a])); return xs.length ? xs.reduce((s, x) => s + x, 0) / xs.length : null; };
-const BOOKING_CSV_HEADER = ['Reference ID', 'LAN', 'Booking ID', 'Bank', 'Branch', 'GLO', 'Valuer', 'Agency', 'Status', 'Requested', 'Arrived', 'Valuation started', 'Valued', 'Closed', 'Items', 'Gross g', 'Stone g', 'Net g', 'Karat', 'Valuation', 'Loan amount', 'Fee', 'Rating'];
-const bookingCsvRow = b => [b.refId, b.lan, b.bookingId, b.bankName, branchName(b.branchCode), b.gloName || b.gloId, valuerName(b.valuerSysId), agencyName(b.agencyId), STATUS[b.status] ? STATUS[b.status][0] : b.status, fmtDate(b.requestedAt), fmtDate(b.arrivedAt), fmtDate(b.startedAt), fmtDate(b.valuedAt || b.completedAt), fmtDate(b.closedAt), b.itemCount, b.grossWeightG, b.stoneWeightG, b.netWeightG, b.karat, b.valuationAmount, b.loanAmount, b.fee, b.rating];
+const BOOKING_CSV_HEADER = ['Reference ID', 'LAN', 'Customer', 'Booking ID', 'Bank', 'Branch', 'GLO', 'Valuer', 'Agency', 'Status', 'Requested', 'ETA min', 'Arrived', 'Late by min', 'Valuation started', 'Valued', 'Closed', 'Items', 'Gross g', 'Stone g', 'Net g', 'Karat', 'Precious stones', 'Valuation', 'Loan amount', 'Fee', 'Rating', 'Reason'];
+const stonesText = b => (b.preciousStones || []).map(x => `${x.type}${x.weightCt ? ' ' + x.weightCt + ' ct' : ''}`).join('; ');
+const bookingCsvRow = b => [b.refId, b.lan, b.customerName, b.bookingId, b.bankName, branchName(b.branchCode), b.gloName || b.gloId, valuerName(b.valuerSysId), agencyName(b.agencyId), STATUS[b.status] ? STATUS[b.status][0] : b.status, fmtDate(b.requestedAt), b.etaMins, fmtDate(b.arrivedAt), b.lateByMins, fmtDate(b.startedAt), fmtDate(b.valuedAt || b.completedAt), fmtDate(b.closedAt), b.itemCount, b.grossWeightG, b.stoneWeightG, b.netWeightG, b.karat, stonesText(b), b.valuationAmount, b.loanAmount, b.fee, b.rating, b.cancelReason || b.closeReason];
 window.openDoc = async (kind, id, field, label) => {
   try {
     const { dataUrl } = await api(`/docs/${kind}/${encodeURIComponent(id)}/${field}`);
@@ -314,7 +322,7 @@ window.openDoc = async (kind, id, field, label) => {
 };
 function describePayout(p) {
   if (!p) return 'Not set';
-  const ni = `${inr(p.notInterestedPerCase || 0)} if not interested`;
+  const ni = `${inr(p.notInterestedPerCase || 0)} if not interested, ${inr(p.rejectedPerCase != null ? p.rejectedPerCase : p.notInterestedPerCase || 0)} if rejected`;
   if (p.mode === 'percent') return `${p.percent || 0}% of loan amount, ${ni}`;
   if (p.mode === 'slab') return `Slabs: ${(p.slabs || []).map(s => `up to ${inr(s.upTo)}: ${inr(s.amount)}`).join('; ')}. ${ni}`;
   return `${inr(p.disbursedPerCase || 0)} per disbursed case, ${ni}`;
@@ -328,12 +336,49 @@ function payoutFields(p = {}, prefix = 'payout') {
     <div data-mode="per_case" class="${p.mode && p.mode !== 'per_case' ? 'hidden' : ''}"><label class="lbl">Fee per disbursed case (₹)</label><input name="${prefix}.disbursedPerCase" data-keep type="number" min="0" class="inp" value="${esc(p.disbursedPerCase ?? '')}" placeholder="e.g. 400"></div>
     <div data-mode="percent" class="${p.mode === 'percent' ? '' : 'hidden'}"><label class="lbl">% of loan amount</label><input name="${prefix}.percent" data-keep type="number" min="0" step="0.01" class="inp" value="${esc(p.percent ?? '')}" placeholder="e.g. 0.1"></div>
     <div data-mode="slab" class="${p.mode === 'slab' ? '' : 'hidden'}"><label class="lbl">Slabs, one per line: loan amount up to, fee</label><textarea name="${prefix}.slabs" data-keep rows="3" class="inp font-mono" placeholder="100000,250&#10;500000,450&#10;10000000,750">${esc(slabs)}</textarea></div>
-    <div><label class="lbl">Fee when the customer is not interested (₹)</label><input name="${prefix}.notInterestedPerCase" data-keep type="number" min="0" class="inp" value="${esc(p.notInterestedPerCase ?? '')}" placeholder="e.g. 150"></div></div>`;
+    <div class="grid grid-cols-2 gap-2"><div><label class="lbl">Fee when the customer is not interested (₹)</label><input name="${prefix}.notInterestedPerCase" data-keep type="number" min="0" class="inp" value="${esc(p.notInterestedPerCase ?? '')}" placeholder="e.g. 150"></div>
+    <div><label class="lbl">Fee when the bank rejects the loan (₹)</label><input name="${prefix}.rejectedPerCase" data-keep type="number" min="0" class="inp" value="${esc(p.rejectedPerCase ?? '')}" placeholder="Blank = same as not interested"></div></div></div>`;
 }
 function readPayout(fd, prefix = 'payout') {
   const slabs = String(fd.get(prefix + '.slabs') || '').split('\n').map(l => l.split(',').map(s => s.trim())).filter(x => x[0]).map(([upTo, amount]) => ({ upTo: Number(upTo), amount: Number(amount) }));
-  return { mode: fd.get(prefix + '.mode'), disbursedPerCase: fd.get(prefix + '.disbursedPerCase'), percent: fd.get(prefix + '.percent'), notInterestedPerCase: fd.get(prefix + '.notInterestedPerCase'), slabs };
+  return { mode: fd.get(prefix + '.mode'), disbursedPerCase: fd.get(prefix + '.disbursedPerCase'), percent: fd.get(prefix + '.percent'), notInterestedPerCase: fd.get(prefix + '.notInterestedPerCase'), rejectedPerCase: fd.get(prefix + '.rejectedPerCase'), slabs };
 }
+
+// Agency contracts: days until expiry and a badge
+const daysLeft = d => d ? Math.ceil((new Date(d) - Date.now()) / 86400000) : null;
+function contractBadge(a) {
+  const n = daysLeft(a.contractExpiry), alert = (cache.settings && cache.settings.contractAlertDays) || 60;
+  if (n == null) return '<span class="text-slate-500">No contract date</span>';
+  const date = new Date(a.contractExpiry).toLocaleDateString('en-IN', { day: '2-digit', month: 'short', year: 'numeric' });
+  if (n < 0) return `<span class="text-red-300 font-semibold">Contract expired ${date}</span>`;
+  if (n <= alert) return `<span class="text-amber-300 font-semibold">Contract ends ${date} (${n} day${n === 1 ? '' : 's'})</span>`;
+  return `<span class="text-slate-400">Contract until ${date}</span>`;
+}
+function contractAlerts(agencies) {
+  const alert = (cache.settings && cache.settings.contractAlertDays) || 60;
+  const due = agencies.filter(a => a.contractExpiry && daysLeft(a.contractExpiry) <= alert).sort((x, y) => new Date(x.contractExpiry) - new Date(y.contractExpiry));
+  if (!due.length) return '';
+  return `<div class="card p-4 mb-5 border-amber-500/40 bg-amber-500/5"><div class="font-semibold text-amber-200 text-sm mb-1 flex items-center gap-2"><i data-lucide="file-clock" class="w-4 h-4"></i> Agency contracts due for renewal</div>
+    <div class="text-xs space-y-1">${due.map(a => `<div class="flex flex-wrap gap-2 items-center"><span class="font-semibold">${esc(a.agencyName)}</span> ${contractBadge(a)}${session.role === 'ho' ? ` <button class="underline text-blue-300" onclick="renewContract('${esc(a.agencyId)}')">Renew</button>` : ''}</div>`).join('')}</div></div>`;
+}
+window.renewContract = agencyId => {
+  const a = cache.agencies.find(x => x.agencyId === agencyId); if (!a) return;
+  openModal(`Renew contract: ${a.agencyName}`, `<form class="space-y-3"><p class="text-xs text-slate-400">${contractBadge(a)}</p>
+    <div><label class="lbl" for="rc-date">New contract expiry date *</label><input id="rc-date" name="contractExpiry" type="date" class="inp" required></div>
+    ${fileIn('agreementDoc', 'Renewed agreement (optional, PDF or image)')}
+    <p class="form-err text-xs text-red-400 hidden"></p><button type="submit" class="btn w-full bg-blue-600 hover:bg-blue-700 py-2.5">Save</button></form>`,
+    async fd => { const f = $('modal-body').querySelector('[name=agreementDoc]').files[0]; await api(`/agencies/${encodeURIComponent(agencyId)}/contract`, { method: 'PUT', body: { contractExpiry: fd.get('contractExpiry'), agreementDoc: await readFile(f, 'Agreement'), agreementName: f && f.name } }); toast('Contract updated', `${a.agencyName}'s contract date was saved.`, 'completed'); refresh(); });
+};
+// Cancel a booking (GLO before the valuation starts; valuer after accepting)
+window.cancelBooking = (id, refId) => {
+  const isGlo = session.role === 'glo';
+  const reasons = isGlo ? ['Valuer not arriving', 'Customer left', 'Booked by mistake', 'Other'] : ['Stuck at another job', 'Vehicle breakdown', 'Emergency', 'Other'];
+  openModal('Cancel booking', `<form class="space-y-3"><p class="text-xs text-slate-400">${esc(refId || id)}. ${isGlo ? 'The valuer is told straight away. If the valuer did not turn up, it is recorded against them.' : 'Cancelling after accepting counts as a decline, and you will not get new requests for a while.'}</p>
+    <div><label class="lbl">Reason *</label><select name="reasonPick" class="inp" onchange="this.form.reason.classList.toggle('hidden', this.value !== 'Other')">${reasons.map(r => `<option>${r}</option>`).join('')}</select>
+    <input name="reason" class="inp mt-2 hidden" placeholder="Describe the reason"></div>
+    <p class="form-err text-xs text-red-400 hidden"></p><button type="submit" class="btn w-full bg-red-600 hover:bg-red-700 py-2.5">Cancel booking</button></form>`,
+    async fd => { const pickR = fd.get('reasonPick'); const reason = pickR === 'Other' ? fd.get('reason') : pickR; await api(`/bookings/${id}/cancel`, { method: 'POST', body: { reason } }); toast('Booking cancelled', `${refId || id} was cancelled.`, 'cancelled'); refresh(); });
+};
 
 // ---------- login ----------
 function renderRolePicker() {
@@ -434,12 +479,14 @@ function table(headers, rows) {
 }
 const C = {
   id: b => `<span class="font-mono text-slate-300">${esc(b.bookingId)}</span><div class="text-[10px] text-slate-500">${time(b.requestedAt)}</div>${b.repeatOf ? `<div class="text-[10px] text-amber-300">Repeat of ${esc(b.repeatOf)}</div>` : ''}`,
-  lan: b => `<span class="font-mono">${esc(b.lan || '—')}</span><div class="text-[10px] font-mono text-slate-500">${esc(b.refId || '')}</div>`,
+  lan: b => `<span class="font-mono">${esc(b.lan || '—')}</span><div class="text-[10px] font-mono text-slate-500">${esc(b.refId || '')}</div>${b.customerName ? `<div class="text-[10px] text-slate-400">${esc(b.customerName)}</div>` : ''}`,
   branch: b => esc(branchName(b.branchCode)),
   glo: b => `${esc(b.gloName || b.gloId)}<div class="text-[10px] font-mono text-slate-500">${esc(b.gloId)}</div>`,
   valuer: b => `${esc(valuerName(b.valuerSysId))}<div class="text-[10px] text-slate-500">${esc(agencyName(b.agencyId))}</div>`,
-  goods: b => b.netWeightG != null ? `${esc(b.itemCount)} item${b.itemCount === 1 ? '' : 's'} · <span class="font-semibold">${esc(b.netWeightG)} g net</span>${b.karat ? ` · ${esc(b.karat)}K` : ''}<div class="text-[10px] text-slate-500">Gross ${esc(b.grossWeightG)} g · Stone ${esc(b.stoneWeightG)} g</div>` : '—',
-  status: b => pill(b.status) + (b.status === 'accepted' && b.etaMins ? `<div class="text-[10px] text-slate-500 mt-1">ETA ${esc(b.etaMins)} min</div>` : ''),
+  goods: b => b.netWeightG != null ? `${esc(b.itemCount)} item${b.itemCount === 1 ? '' : 's'} · <span class="font-semibold">${esc(b.netWeightG)} g net</span>${b.karat ? ` · ${esc(b.karat)}K` : ''}<div class="text-[10px] text-slate-500">Gross ${esc(b.grossWeightG)} g · Stone ${esc(b.stoneWeightG)} g</div>${b.preciousStones && b.preciousStones.length ? `<div class="text-[10px] text-fuchsia-300">${esc(stonesText(b))}</div>` : ''}` : '—',
+  status: b => pill(b.status) + (b.status === 'accepted' && b.etaMins ? `<div class="text-[10px] text-slate-500 mt-1">ETA ${esc(b.etaMins)} min</div>` : '')
+    + (b.lateByMins > ((cache.settings && cache.settings.lateGraceMins) || 0) ? `<div class="text-[10px] text-amber-300 mt-1">Arrived ${esc(b.lateByMins)} min late</div>` : '')
+    + (b.cancelReason ? `<div class="text-[10px] text-slate-400 mt-1">${esc(b.cancelReason)}</div>` : '') + (b.closeReason ? `<div class="text-[10px] text-slate-400 mt-1">${esc(b.closeReason)}</div>` : ''),
   value: b => `<span class="font-semibold">${inr(b.valuationAmount)}</span>`,
   loan: b => b.loanAmount ? inr(b.loanAmount) : '—',
   fee: b => b.fee != null ? inr(b.fee) : '—',
@@ -499,7 +546,8 @@ async function viewBook() {
       <div><div class="text-[11px] text-slate-400">Your branch</div><div class="font-bold">${esc(m.branch.branchName)}</div><div class="text-xs text-slate-400">${esc(m.branch.bankName || '')} · ${esc(m.branch.locality || '')} · ${esc(m.branch.branchCode)}</div></div>
       ${pendingRepeat ? `<div class="text-xs bg-amber-500/10 border border-amber-500/30 text-amber-200 rounded-lg p-3">Repeat valuation for ${esc(pendingRepeat.refId)}. <button class="underline" onclick="cancelRepeat()">Cancel</button></div>` : ''}
       <div><label class="lbl">Loan account number (LAN), optional now</label><input id="bk-lan" data-keep class="inp font-mono" placeholder="e.g. GL2026001234" value="${esc(lan)}"></div>
-      <p class="text-[11px] text-slate-500">You can add the LAN now or when you close the case; it is required at closure. A reference ID is created for every request. Valuers who declined your earlier requests are hidden${m.hiddenAfterRejection ? ` (${m.hiddenAfterRejection} hidden)` : ''}.</p>
+      <div><label class="lbl">Customer name (optional)</label><input id="bk-cust" data-keep class="inp" placeholder="Leave blank if your policy does not allow it" value="${esc($('bk-cust')?.value || '')}"></div>
+      <p class="text-[11px] text-slate-500">You can add the LAN now or when you close the case; it is required at closure. A reference ID is created for every request. A valuer who declines or cancels is paused for new requests for ${esc(m.declineCooldownHours ?? 24)} hours${m.hiddenAfterRejection ? ` (${m.hiddenAfterRejection} paused now)` : ''}.</p>
     </div>
     <div class="card p-5 lg:col-span-2">
       <div class="flex justify-between items-center mb-3"><h2 class="font-bold">Valuers near you</h2><span class="text-xs text-slate-400">${m.valuers.filter(v => v.status === 'available').length} available · nearest first</span></div>
@@ -518,8 +566,8 @@ window.cancelRepeat = () => { pendingRepeat = null; refresh(); };
 window.requestValuer = async sysId => {
   const lan = $('bk-lan').value.trim();
   try {
-    await api('/bookings', { method: 'POST', body: { valuerSysId: sysId, lan, repeatOf: pendingRepeat ? pendingRepeat.refId : undefined } });
-    $('bk-lan').value = ''; pendingRepeat = null;
+    await api('/bookings', { method: 'POST', body: { valuerSysId: sysId, lan, customerName: $('bk-cust').value.trim(), repeatOf: pendingRepeat ? pendingRepeat.refId : undefined } });
+    $('bk-lan').value = ''; $('bk-cust').value = ''; pendingRepeat = null;
     await poll(); refresh();
   } catch (err) { toast('Could not send request', err.message, 'rejected'); }
 };
@@ -527,6 +575,7 @@ async function viewGloBookings() {
   const list = await api('/bookings');
   cache.lastGloList = list;
   const live = list.filter(b => b.status === 'accepted' || b.status === 'arrived');
+  const waiting = list.filter(b => b.status === 'requested');
   const toClose = list.filter(b => b.status === 'valued');
   const shown = applyDateFilter(list);
   const liveCards = live.map(b => `<div class="card p-4 space-y-3 ${b.status === 'arrived' ? 'border-purple-500/50' : 'border-cyan-500/40'}">
@@ -534,17 +583,21 @@ async function viewGloBookings() {
     <div id="gmap-${esc(b.bookingId)}" class="h-56 rounded-lg overflow-hidden"></div>
     <div id="ginfo-${esc(b.bookingId)}" class="text-xs text-slate-300">Loading live location…</div>
     ${b.status === 'arrived' ? `<button class="btn w-full bg-purple-600 hover:bg-purple-700 py-2.5" onclick="reviewCheckin('${esc(b.bookingId)}')">Review check-in &amp; start valuation</button>` : ''}
+    <button class="btn w-full bg-slate-800 hover:bg-red-600/30 text-red-300 border border-red-500/30" onclick="cancelBooking('${esc(b.bookingId)}', '${esc(b.refId || '')}')">Cancel booking</button>
   </div>`).join('');
   const closeCards = toClose.map(b => `<div class="card p-4 space-y-2 border-orange-500/40"><div class="flex justify-between items-start gap-2"><div><div class="text-[11px] text-slate-400 font-mono">${esc(b.refId)}${b.lan ? ' · LAN ' + esc(b.lan) : ''}</div><div class="font-bold">${esc(valuerName(b.valuerSysId))} · ${inr(b.valuationAmount)}</div><div class="text-[11px] text-slate-500">${C.goods(b)}</div></div>${pill(b.status)}</div>
     <div class="flex gap-2"><button class="btn flex-1 bg-orange-500 hover:bg-orange-600 text-slate-950" onclick="closeCase('${esc(b.bookingId)}')">Close case</button>${!b.rating ? `<button class="btn bg-amber-500/20 text-amber-200 border border-amber-500/30" onclick="rateBooking('${esc(b.bookingId)}')">Rate valuer</button>` : ''}</div></div>`).join('');
-  $('view').innerHTML = (live.length ? `<h2 class="font-bold mb-3">Live tracking</h2><div class="grid md:grid-cols-2 gap-4 mb-6">${liveCards}</div>` : '') +
+  const waitingCards = waiting.map(b => `<div class="card p-4 flex flex-wrap justify-between items-center gap-3 border-blue-500/40"><div><div class="text-[11px] text-slate-400 font-mono">${esc(b.refId)}${b.lan ? ' · LAN ' + esc(b.lan) : ''}</div><div class="font-semibold">${esc(valuerName(b.valuerSysId))} has not answered yet</div><div class="text-[11px] text-slate-500">Sent ${time(b.requestedAt)}</div></div>
+    <button class="btn bg-slate-800 hover:bg-red-600/30 text-red-300 border border-red-500/30" onclick="cancelBooking('${esc(b.bookingId)}', '${esc(b.refId || '')}')">Cancel request</button></div>`).join('');
+  $('view').innerHTML = (waiting.length ? `<h2 class="font-bold mb-3">Waiting for the valuer</h2><div class="grid md:grid-cols-2 gap-4 mb-6">${waitingCards}</div>` : '') + (live.length ? `<h2 class="font-bold mb-3">Live tracking</h2><div class="grid md:grid-cols-2 gap-4 mb-6">${liveCards}</div>` : '') +
     (toClose.length ? `<h2 class="font-bold mb-3">Valued, waiting for you to close</h2><div class="grid md:grid-cols-2 gap-4 mb-6">${closeCards}</div>` : '') +
     `<div class="card p-5"><h2 class="font-bold mb-3">Bookings at ${esc(session.branchName)}</h2>${dateFilterBar(shown, list.length, `bookings-${session.branchCode}-${ymd(new Date())}.csv`)}${table(['Booking', 'LAN · Ref ID', 'Valuer', 'Items & weight', 'Status', 'Valuation', 'Loan', 'Rating', ''],
     bookingRows(shown, [C.id, C.lan, C.valuer, C.goods, C.status, C.value, C.loan, C.rating], b => [
       b.status === 'arrived' ? `<button class="btn bg-purple-600 hover:bg-purple-700" onclick="reviewCheckin('${esc(b.bookingId)}')">Review check-in</button>` : '',
       b.status === 'valued' ? `<button class="btn bg-orange-500 hover:bg-orange-600 text-slate-950" onclick="closeCase('${esc(b.bookingId)}')">Close case</button>` : '',
-      ['valued', ...CLOSED, 'completed'].includes(b.status) && !b.rating ? `<button class="btn bg-amber-500 hover:bg-amber-600 text-slate-950 ml-1" onclick="rateBooking('${esc(b.bookingId)}')">Rate</button>` : '',
-      b.status === 'closed_not_interested' ? `<button class="btn bg-slate-800 hover:bg-slate-700 ml-1" onclick="bookAgain('${esc(b.refId)}', '${esc(b.lan || '')}')">Book again</button>` : ''
+      (['valued', ...CLOSED, 'completed'].includes(b.status) || (b.status === 'cancelled_by_glo' && b.noShow)) && !b.rating ? `<button class="btn bg-amber-500 hover:bg-amber-600 text-slate-950 ml-1" onclick="rateBooking('${esc(b.bookingId)}')">Rate</button>` : '',
+      ['requested', 'accepted', 'arrived'].includes(b.status) ? `<button class="btn bg-slate-800 text-red-300 ml-1" onclick="cancelBooking('${esc(b.bookingId)}', '${esc(b.refId || '')}')">Cancel</button>` : '',
+      ['closed_not_interested', 'rejected', ...CANCELLED].includes(b.status) ? `<button class="btn bg-slate-800 hover:bg-slate-700 ml-1" onclick="bookAgain('${esc(b.refId)}', '${esc(b.lan || '')}')">Book again</button>` : ''
     ].join('')))}</div>`;
   live.forEach(b => trackBooking(b.bookingId, 'gmap-' + b.bookingId, 'ginfo-' + b.bookingId));
 }
@@ -554,14 +607,18 @@ window.closeCase = id => {
   openModal('Close case', `<form class="space-y-4">
     <p class="text-xs text-slate-400">${esc(b.refId || id)} · valued at ${inr(b.valuationAmount)}. The LAN is required to close the case, so billing can be matched.</p>
     <div class="grid grid-cols-2 gap-2 text-sm">
-      <label class="card p-3 cursor-pointer flex gap-2 items-center"><input type="radio" name="outcome" value="disbursed" checked onchange="$('cc-loan').classList.remove('hidden')"> Loan disbursed</label>
-      <label class="card p-3 cursor-pointer flex gap-2 items-center"><input type="radio" name="outcome" value="not_interested" onchange="$('cc-loan').classList.add('hidden')"> Customer not interested</label></div>
+      <label class="card p-3 cursor-pointer flex gap-2 items-center"><input type="radio" name="outcome" value="disbursed" checked onchange="ccOutcome(this.value)"> Loan disbursed</label>
+      <label class="card p-3 cursor-pointer flex gap-2 items-center"><input type="radio" name="outcome" value="not_interested" onchange="ccOutcome(this.value)"> Customer not interested</label>
+      <label class="card p-3 cursor-pointer flex gap-2 items-center col-span-2"><input type="radio" name="outcome" value="rejected" onchange="ccOutcome(this.value)"> Rejected by the bank</label></div>
     <div><label class="lbl" for="cc-lan">Loan account / application number (LAN) *</label><input id="cc-lan" name="lan" class="inp font-mono" required value="${esc(b.lan || '')}" placeholder="e.g. GL2026001234"></div>
     <div id="cc-loan"><label class="lbl" for="cc-amt">Disbursed loan amount (₹) *</label><input id="cc-amt" name="loanAmount" type="number" min="1" class="inp" placeholder="e.g. 250000"></div>
+    <div id="cc-reason" class="hidden"><label class="lbl" for="cc-why">Reason (optional)</label><input id="cc-why" name="reason" class="inp" placeholder="e.g. Purity below the bank's norm"></div>
+    ${b.customerName ? '' : `<div><label class="lbl" for="cc-cust">Customer name (optional)</label><input id="cc-cust" name="customerName" class="inp"></div>`}
     <p class="form-err text-xs text-red-400 hidden"></p>
     <button type="submit" class="btn w-full bg-orange-500 hover:bg-orange-600 text-slate-950 py-2.5">Close case</button></form>`,
-    async fd => { await api(`/bookings/${id}/close`, { method: 'POST', body: { outcome: fd.get('outcome'), lan: fd.get('lan'), loanAmount: fd.get('loanAmount') } }); toast('Case closed', `${b.refId || id} is closed.`, 'closed'); refresh(); });
+    async fd => { await api(`/bookings/${id}/close`, { method: 'POST', body: { outcome: fd.get('outcome'), lan: fd.get('lan'), loanAmount: fd.get('loanAmount'), reason: fd.get('reason'), customerName: fd.get('customerName') } }); toast('Case closed', `${b.refId || id} is closed.`, 'closed'); refresh(); });
 };
+window.ccOutcome = v => { $('cc-loan').classList.toggle('hidden', v !== 'disbursed'); $('cc-reason').classList.toggle('hidden', v === 'disbursed'); };
 window.reviewCheckin = async id => {
   try {
     const r = await api(`/bookings/${id}/checkin-review`);
@@ -699,13 +756,13 @@ const mappingText = v => v.branchCodes && v.branchCodes.length ? v.branchCodes.m
 const docLinks = v => [v.hasKycDoc ? `<button class="underline text-blue-300" onclick="openDoc('valuer','${esc(v.sysId)}','kycDoc','KYC copy: ${esc(v.name)}')">KYC</button>` : '', v.hasAuthorityLetter ? `<button class="underline text-blue-300" onclick="openDoc('valuer','${esc(v.sysId)}','authorityLetter','Authority letter: ${esc(v.name)}')">Letter</button>` : ''].filter(Boolean).join(' · ') || '—';
 function valuerTable(valuers, ratings, manager) {
   const rmap = Object.fromEntries((ratings || []).map(r => [r.sysId, r]));
-  return table(['Valuer', 'Status', 'Serves', 'KYC', 'Face / eKYC', 'Rating', 'Done', 'Declines', ''], valuers.map(v => { const r = rmap[v.sysId] || {}; return `<tr class="border-t border-slate-800"><td><div class="font-semibold">${esc(v.name)}</div><div class="text-[10px] font-mono text-slate-500">${esc(v.sysId)}${manager === 'ho' ? ' · ' + esc(agencyName(v.agencyId)) : ''}</div></td>
+  return table(['Valuer', 'Status', 'Serves', 'KYC', 'Face / eKYC', 'Rating', 'Done', 'Late', 'Declines / cancels', ''], valuers.map(v => { const r = rmap[v.sysId] || {}; return `<tr class="border-t border-slate-800"><td><div class="font-semibold">${esc(v.name)}</div><div class="text-[10px] font-mono text-slate-500">${esc(v.sysId)}${manager === 'ho' ? ' · ' + esc(agencyName(v.agencyId)) : ''}</div>${v.previousSysIds && v.previousSysIds.length ? `<div class="text-[10px] text-slate-400">Earlier: ${esc(v.previousSysIds.join(', '))} (${esc((v.previousAgencies || []).map(a => a === 'INDEPENDENT' ? 'Independent' : agencyName(a)).join(', '))})</div>` : ''}${v.movedToSysId ? `<div class="text-[10px] text-slate-400">Now ${esc(v.movedToSysId)}</div>` : ''}</td>
     <td>${valuerStateBadge(v)}</td><td class="text-[11px]">${esc(mappingText(v))}</td><td class="text-[11px]">${esc(v.kycIdType || '')} ${esc(v.kycIdNumber || '')}<div>${docLinks(v)}</div></td>
     <td class="text-[11px]">${v.hasFace ? '<span class="text-emerald-300">Face ✓</span>' : '<span class="text-slate-500">No face</span>'} · ${v.ekyc && v.ekyc.status !== 'none' ? '<span class="text-emerald-300">eKYC recorded</span>' : '<span class="text-slate-500">No eKYC</span>'}</td>
-    <td>${stars(r.avgRating)}</td><td>${r.completed || 0}</td><td>${v.rejectionsCount || 0}</td>
+    <td>${stars(r.avgRating)}</td><td>${r.completed || 0}</td><td class="${r.lateCount ? 'text-amber-300' : ''}">${r.lateCount || 0}${r.noShowCount ? `<div class="text-[10px] text-red-300">${r.noShowCount} no-show</div>` : ''}</td><td>${v.rejectionsCount || 0}${r.cancelledCount ? `<div class="text-[10px] text-slate-400">${r.cancelledCount} cancelled</div>` : ''}</td>
     <td class="text-right whitespace-nowrap">${v.approval === 'approved' || !v.approval ? `<button class="btn bg-slate-800 hover:bg-slate-700" onclick="editMapping('${esc(v.sysId)}')">Mapping</button>` : ''}
       ${v.active !== false && v.approval !== 'rejected' ? `<button class="btn bg-red-600/20 text-red-300 border border-red-500/30 ml-1" onclick="disengage('${esc(v.sysId)}')">Disengage</button>` : ''}
-      ${v.active === false && manager === 'ho' ? `<button class="btn bg-emerald-600/20 text-emerald-300 border border-emerald-500/30 ml-1" onclick="reengage('${esc(v.sysId)}')">Re-engage</button>` : ''}</td></tr>`; }).join('') || '<tr><td colspan="9" class="text-center text-slate-500 italic py-6">No valuers yet.</td></tr>');
+      ${v.active === false && manager === 'ho' ? `<button class="btn bg-emerald-600/20 text-emerald-300 border border-emerald-500/30 ml-1" onclick="reengage('${esc(v.sysId)}')">Re-engage</button>` : ''}</td></tr>`; }).join('') || '<tr><td colspan="10" class="text-center text-slate-500 italic py-6">No valuers yet.</td></tr>');
 }
 
 // ---------- Valuer ----------
@@ -732,9 +789,10 @@ async function valuerHeader() {
   const [me, ratings] = await Promise.all([api('/valuers/me'), api('/ratings')]);
   const mine = ratings.find(r => r.sysId === session.id) || {};
   const online = me.status !== 'offline';
-  return `<div class="card p-4 flex flex-wrap items-center justify-between gap-3 mb-5">
+  const paused = me.pausedUntil && new Date(me.pausedUntil) > new Date();
+  return (paused ? `<div class="card p-4 mb-3 border-amber-500/40 bg-amber-500/5 flex flex-wrap justify-between items-center gap-3 text-sm"><span class="text-amber-200">You are paused for new requests until ${esc(fmtDate(me.pausedUntil))} after a recent decline or cancellation.</span><button class="btn bg-emerald-600 hover:bg-emerald-700" onclick="setAvailability('available')">I'm available now</button></div>` : '') + `<div class="card p-4 flex flex-wrap items-center justify-between gap-3 mb-5">
     <div class="flex items-center gap-3"><span class="w-3 h-3 rounded-full ${me.status === 'available' ? 'bg-emerald-400 animate-pulse' : me.status === 'engaged' ? 'bg-yellow-400' : 'bg-slate-500'}"></span>
-      <div><div class="font-bold">${me.status === 'available' ? 'Online · available for requests' : me.status === 'engaged' ? 'On a job' : 'Offline'}</div><div class="text-xs text-slate-400">My rating: ${stars(mine.avgRating)} · ${mine.completed || 0} valuations done</div></div></div>
+      <div><div class="font-bold">${me.status === 'available' ? (paused ? 'Online · paused for new requests' : 'Online · available for requests') : me.status === 'engaged' ? 'On a job' : 'Offline'}</div><div class="text-xs text-slate-400">My rating: ${stars(mine.avgRating)} · ${mine.completed || 0} valuations done</div></div></div>
     <div class="flex flex-wrap gap-2"><button class="btn bg-slate-950 border border-emerald-500/40 text-emerald-300" onclick="registerFace()">Face registered ✓ · update</button>
     <button class="btn ${online ? 'bg-slate-800 hover:bg-slate-700' : 'bg-emerald-600 hover:bg-emerald-700'}" ${me.status === 'engaged' ? 'disabled' : ''} onclick="setAvailability('${online ? 'offline' : 'available'}')">${online ? 'Go offline' : 'Go online'}</button></div></div>`;
 }
@@ -763,8 +821,9 @@ async function viewValuerRequests() {
         <div><label class="lbl" for="trk-${esc(b.bookingId)}">Location sharing</label><select id="trk-${esc(b.bookingId)}" data-keep class="inp"><option value="simulated">Demo drive (60 s)</option><option value="gps">My phone's GPS</option></select></div></div>
         <div class="flex gap-2"><button class="btn flex-1 bg-emerald-600 hover:bg-emerald-700 py-2.5" onclick="acceptReq('${esc(b.bookingId)}')">Accept</button><button class="btn flex-1 bg-red-600/80 hover:bg-red-600 py-2.5" onclick="rejectReq('${esc(b.bookingId)}')">Decline</button></div>`
       : b.status === 'accepted' ? `<div id="vmap-${esc(b.bookingId)}" class="h-48 rounded-lg overflow-hidden"></div><div id="vinfo-${esc(b.bookingId)}" class="text-xs text-slate-300">Loading location…</div>
-        <button class="btn w-full bg-purple-600 hover:bg-purple-700 py-2.5 flex items-center justify-center gap-2" onclick="checkinReq('${esc(b.bookingId)}')"><i data-lucide="scan-face" class="w-4 h-4"></i> Check in with face verification</button>`
-      : b.status === 'arrived' ? `<div class="text-xs text-purple-200 bg-purple-500/10 border border-purple-500/30 rounded-lg p-3">Checked in and face verified. Waiting for the GLO to confirm and start the valuation.</div>`
+        <button class="btn w-full bg-purple-600 hover:bg-purple-700 py-2.5 flex items-center justify-center gap-2" onclick="checkinReq('${esc(b.bookingId)}')"><i data-lucide="scan-face" class="w-4 h-4"></i> Check in with face verification</button>
+        <button class="btn w-full bg-slate-800 text-red-300 border border-red-500/30" onclick="cancelBooking('${esc(b.bookingId)}', '${esc(b.refId || '')}')">I can't make it · cancel</button>`
+      : b.status === 'arrived' ? `<div class="text-xs text-purple-200 bg-purple-500/10 border border-purple-500/30 rounded-lg p-3">Checked in and face verified. Waiting for the GLO to confirm and start the valuation.</div>${b.lateByMins > ((cache.settings && cache.settings.lateGraceMins) || 0) ? `<div class="text-xs text-amber-300">Arrived ${esc(b.lateByMins)} min after the promised time.</div>` : ''}`
       : `<button class="btn w-full bg-emerald-600 hover:bg-emerald-700 py-2.5" onclick="completeReq('${esc(b.bookingId)}')">Valuation completed</button>`}
   </div>`).join('');
   $('view').innerHTML = head + `<div class="grid md:grid-cols-2 gap-4">${cards || '<div class="card p-8 text-center text-slate-500 text-sm md:col-span-2">No open requests. New requests will pop up here.</div>'}</div>`;
@@ -784,13 +843,17 @@ window.completeReq = id => {
       <div><label class="lbl" for="vc-stone">Stone weight (g)</label><input id="vc-stone" name="stone" type="number" min="0" step="0.001" class="inp" value="0"></div>
       <div class="col-span-2"><label class="lbl" for="vc-net">Net weight (g)</label><input id="vc-net" class="inp font-semibold text-emerald-300" readonly tabindex="-1" placeholder="Gross minus stone"></div>
     </div>
+    <div class="border border-slate-800 rounded-lg p-3 space-y-2"><div class="text-[11px] font-semibold text-slate-300">Precious stones (optional)</div><p class="text-[10px] text-slate-500">Not lent against, but recorded because they add value if the ornaments are ever auctioned.</p>
+      ${[0, 1, 2].map(i => `<div class="grid grid-cols-2 gap-2 ${i ? 'hidden stone-extra' : ''}"><select name="stoneType${i}" class="inp">${STONE_TYPES.map(t => `<option>${t}</option>`).join('')}</select><input name="stoneCt${i}" type="number" min="0.01" step="0.01" class="inp" placeholder="Weight in carats"></div>`).join('')}
+      <button type="button" class="text-[11px] underline text-blue-300" onclick="const h = this.parentElement.querySelector('.stone-extra.hidden'); if (h) h.classList.remove('hidden'); if (!this.parentElement.querySelector('.stone-extra.hidden')) this.remove()">Add another stone</button></div>
     <div><label class="lbl" for="vc-amount">Valuation amount (₹) *</label><input id="vc-amount" name="amount" type="number" min="1" step="1" class="inp text-lg font-semibold" placeholder="e.g. 356000" required></div>
     <p class="form-err text-xs text-red-400 hidden"></p>
     <button type="submit" class="btn w-full bg-emerald-600 hover:bg-emerald-700 py-2.5">Submit valuation</button></form>`,
     async fd => {
       const gross = Number(fd.get('gross')), stone = Number(fd.get('stone') || 0);
       if (!(stone < gross)) throw new Error('Stone weight must be less than the gross weight.');
-      await api(`/bookings/${id}/complete`, { method: 'POST', body: { itemCount: fd.get('items'), grossWeightG: gross, stoneWeightG: stone, karat: fd.get('karat'), valuationAmount: fd.get('amount') } });
+      const preciousStones = [0, 1, 2].map(i => ({ type: fd.get('stoneType' + i), weightCt: fd.get('stoneCt' + i) })).filter(x => x.type && x.type !== 'None');
+      await api(`/bookings/${id}/complete`, { method: 'POST', body: { itemCount: fd.get('items'), grossWeightG: gross, stoneWeightG: stone, karat: fd.get('karat'), preciousStones, valuationAmount: fd.get('amount') } });
       toast('Valuation submitted', 'The GLO will close the case.', 'completed');
       refresh();
     });
@@ -809,7 +872,7 @@ async function viewAgencyTeam() {
   const vs = cache.valuers;
   const active = list.filter(b => ACTIVE.includes(b.status)).length;
   const canAdd = cache.settings.approvalMode !== 'ho_only';
-  $('view').innerHTML = `<div class="grid grid-cols-2 md:grid-cols-4 gap-4 mb-5">${stat('Active valuers', vs.filter(v => v.active !== false && v.approval === 'approved').length, `${vs.filter(v => v.approval === 'pending').length} awaiting approval`)}${stat('Available now', vs.filter(v => v.status === 'available' && v.active !== false && v.approval === 'approved').length)}${stat('Active jobs', active)}${stat('Valued', list.filter(b => ['valued', ...CLOSED, 'completed'].includes(b.status)).length)}</div>
+  $('view').innerHTML = contractAlerts(cache.agencies.filter(a => a.agencyId === session.id)) + `<div class="grid grid-cols-2 md:grid-cols-4 gap-4 mb-5">${stat('Active valuers', vs.filter(v => v.active !== false && v.approval === 'approved').length, `${vs.filter(v => v.approval === 'pending').length} awaiting approval`)}${stat('Available now', vs.filter(v => v.status === 'available' && v.active !== false && v.approval === 'approved').length)}${stat('Active jobs', active)}${stat('Valued', list.filter(b => ['valued', ...CLOSED, 'completed'].includes(b.status)).length)}</div>
   <div class="card p-5 mb-5"><h2 class="font-bold mb-3">${esc(session.name)} · valuers</h2>${valuerTable(vs, ratings, 'agency')}</div>
   ${canAdd ? `<div class="grid lg:grid-cols-2 gap-5"><div class="card p-5"><div class="font-bold text-sm mb-1">Add a valuer</div><p class="text-xs text-slate-400 mb-3">New valuers go to head office for approval before branches can see them.</p>${valuerForm(true)}</div>${bulkCard()}</div>`
     : '<div class="card p-4 text-sm text-slate-400">Your bank adds valuers through head office. Send new valuer details to head office.</div>'}`;
@@ -828,15 +891,15 @@ async function viewBilling() {
   const r = await api('/billing?month=' + billingMonth);
   const isHo = session.role === 'ho';
   const header = ['Closed on', 'Reference ID', 'LAN', 'Branch', 'GLO', 'Valuer', 'Agency', 'Outcome', 'Valuation', 'Loan amount', 'Fee'];
-  const rowOf = b => [fmtDate(b.closedAt), b.refId, b.lan, branchName(b.branchCode), b.gloId, valuerName(b.valuerSysId), agencyName(b.agencyId), b.status === 'closed_disbursed' ? 'Disbursed' : 'Not interested', b.valuationAmount, b.loanAmount, b.fee];
+  const rowOf = b => [fmtDate(b.closedAt), b.refId, b.lan, branchName(b.branchCode), b.gloId, valuerName(b.valuerSysId), agencyName(b.agencyId), OUTCOME[b.status] || b.status, b.valuationAmount, b.loanAmount, b.fee];
   window.billingCsv = agencyId => { const rows = r.rows.filter(b => agencyId === undefined || (b.agencyId || 'INDEPENDENT') === agencyId); downloadCsv(`${agencyId === undefined ? 'all-agencies' : agencyId}-invoice-${billingMonth}.csv`, header, rows.map(rowOf)); };
   const total = r.summary.reduce((s, x) => s + x.feeTotal, 0);
-  const summaryRows = r.summary.map(s => { const a = cache.agencies.find(x => x.agencyId === s.agencyId); const key = s.agencyId || 'INDEPENDENT'; return `<tr class="border-t border-slate-800"><td class="font-semibold">${esc(s.agencyId ? agencyName(s.agencyId) : 'Independent valuers')}</td><td>${s.cases}</td><td>${s.disbursed}</td><td>${s.notInterested}</td><td>${inr(s.loanTotal)}</td><td class="font-semibold">${inr(s.feeTotal)}</td>
+  const summaryRows = r.summary.map(s => { const a = cache.agencies.find(x => x.agencyId === s.agencyId); const key = s.agencyId || 'INDEPENDENT'; return `<tr class="border-t border-slate-800"><td class="font-semibold">${esc(s.agencyId ? agencyName(s.agencyId) : 'Independent valuers')}</td><td>${s.cases}</td><td>${s.disbursed}</td><td>${s.notInterested}</td><td>${s.rejected || 0}</td><td>${inr(s.loanTotal)}</td><td class="font-semibold">${inr(s.feeTotal)}</td>
     <td class="text-[11px] text-slate-400">${esc(describePayout(s.agencyId ? a && a.payout : cache.settings.independentPayout))}</td><td class="text-right whitespace-nowrap"><button class="btn bg-slate-800 hover:bg-slate-700" onclick="billingCsv('${esc(key)}')">Invoice CSV</button>${isHo && s.agencyId ? ` <button class="btn bg-slate-800 hover:bg-slate-700" onclick="editPayout('${esc(s.agencyId)}')">Payout grid</button>` : ''}</td></tr>`; }).join('');
   $('view').innerHTML = `<div class="flex flex-wrap items-end gap-3 mb-4"><h2 class="font-bold mr-auto">Billing</h2><div><label class="lbl" for="bill-month">Month</label><input id="bill-month" type="month" class="inp" value="${billingMonth}" onchange="billingMonth = this.value; refresh()"></div>
     <button class="btn bg-blue-600 hover:bg-blue-700 flex items-center gap-1" onclick="billingCsv()"><i data-lucide="download" class="w-3.5 h-3.5"></i> ${isHo ? 'All cases CSV' : 'Monthly invoice CSV'}</button></div>
   <div class="grid grid-cols-2 md:grid-cols-4 gap-4 mb-5">${stat('Closed cases', r.rows.length)}${stat('Disbursed', r.rows.filter(b => b.status === 'closed_disbursed').length)}${stat('Loans disbursed', inr(r.rows.reduce((s, b) => s + (b.loanAmount || 0), 0)))}${stat(isHo ? 'Payable to valuers' : 'Your fees', inr(total))}</div>
-  ${isHo ? `<div class="card p-5 mb-5"><h3 class="font-bold text-sm mb-3">By agency</h3>${table(['Agency', 'Cases', 'Disbursed', 'Not interested', 'Loans', 'Fees', 'Payout grid', ''], summaryRows || '<tr><td colspan="8" class="text-center text-slate-500 italic py-6">No closed cases this month.</td></tr>')}${cache.agencies.length ? `<p class="text-[11px] text-slate-500 mt-3">Payout grids: ${cache.agencies.map(a => `<button class="underline" onclick="editPayout('${esc(a.agencyId)}')">${esc(a.agencyName)}</button>`).join(' · ')} · <button class="underline" onclick="showSub('settings')">Independent valuers</button></p>` : ''}</div>` : `<div class="card p-4 mb-5 text-xs text-slate-400">Your payout grid: ${esc(describePayout((cache.agencies.find(a => a.agencyId === session.id) || {}).payout))}</div>`}
+  ${isHo ? `<div class="card p-5 mb-5"><h3 class="font-bold text-sm mb-3">By agency</h3>${table(['Agency', 'Cases', 'Disbursed', 'Not interested', 'Rejected', 'Loans', 'Fees', 'Payout grid', ''], summaryRows || '<tr><td colspan="9" class="text-center text-slate-500 italic py-6">No closed cases this month.</td></tr>')}${cache.agencies.length ? `<p class="text-[11px] text-slate-500 mt-3">Payout grids: ${cache.agencies.map(a => `<button class="underline" onclick="editPayout('${esc(a.agencyId)}')">${esc(a.agencyName)}</button>`).join(' · ')} · <button class="underline" onclick="showSub('settings')">Independent valuers</button></p>` : ''}</div>` : `<div class="card p-4 mb-5 text-xs text-slate-400">Your payout grid: ${esc(describePayout((cache.agencies.find(a => a.agencyId === session.id) || {}).payout))}</div>`}
   <div class="card p-5"><h3 class="font-bold text-sm mb-3">Cases closed in ${esc(new Date(billingMonth + '-01T00:00').toLocaleDateString('en-IN', { month: 'long', year: 'numeric' }))}</h3>${table(['Closed', 'LAN · Ref ID', 'Branch', 'Valuer', 'Outcome', 'Valuation', 'Loan', 'Fee'], r.rows.map(b => `<tr class="border-t border-slate-800"><td>${time(b.closedAt)}</td><td>${C.lan(b)}</td><td>${esc(branchName(b.branchCode))}</td><td>${C.valuer(b)}</td><td>${pill(b.status)}</td><td>${inr(b.valuationAmount)}</td><td>${C.loan(b)}</td><td class="font-semibold">${inr(b.fee)}</td></tr>`).join('') || '<tr><td colspan="8" class="text-center text-slate-500 italic py-6">No closed cases this month.</td></tr>')}</div>`;
 }
 window.editPayout = agencyId => {
@@ -853,10 +916,12 @@ async function viewHoOverview() {
   const avgResp = responded.length ? Math.round(responded.reduce((s, b) => s + (new Date(b.respondedAt) - new Date(b.requestedAt)), 0) / responded.length / 1000) : null;
   const valued = list.filter(b => b.valuationAmount);
   const total = valued.reduce((s, b) => s + (b.valuationAmount || 0), 0);
-  $('view').innerHTML = `<div class="flex justify-between items-center mb-4"><h2 class="font-bold">Network overview</h2><button class="btn bg-red-600/20 text-red-300 border border-red-500/30 hover:bg-red-600/30" onclick="resetDemo()">Reset demo data</button></div>
+  $('view').innerHTML = `<div class="flex flex-wrap gap-2 justify-between items-center mb-4"><h2 class="font-bold">Network overview</h2><div class="flex gap-2"><button class="btn bg-slate-800 hover:bg-slate-700" onclick="addSamples()">Add 100 sample cases</button><button class="btn bg-red-600/20 text-red-300 border border-red-500/30 hover:bg-red-600/30" onclick="resetDemo()">Reset demo data</button></div></div>
+  ${contractAlerts(cache.agencies)}
   <div class="grid grid-cols-2 md:grid-cols-4 gap-4 mb-5">${stat('Branches', cache.branches.length, `${cache.glos.length} GLOs`)}${stat('Valuers', cache.valuers.filter(v => v.active !== false && v.approval === 'approved').length, `${cache.valuers.filter(v => v.status === 'available' && v.active !== false && v.approval === 'approved').length} available now`)}${stat('Agencies', cache.agencies.length, `${cache.valuers.filter(v => !v.agencyId).length} independent valuers`)}${stat('Value assessed', inr(total), `${valued.length} valuations`)}</div>
   <div class="grid grid-cols-2 md:grid-cols-4 gap-4 mb-5">${stat('Awaiting valuer', by('requested'), `${by('accepted') + by('arrived')} en route / on site`)}${stat('Avg response time', avgResp == null ? '—' : avgResp + ' s', 'request to accept/decline')}${stat('Avg time to arrive', mins(avgMs(list, 'requestedAt', 'arrivedAt')), 'request to face check-in')}${stat('Avg valuation time', mins(avgMs(list, 'startedAt', 'valuedAt')), 'check-in confirmed to valued')}</div>
-  <div class="grid grid-cols-2 md:grid-cols-4 gap-4 mb-5">${stat('Avg valuation to closure', mins(avgMs(list, 'valuedAt', 'closedAt')), 'valued to case closed')}${stat('Avg total turnaround', mins(avgMs(list, 'requestedAt', 'closedAt')), 'request to case closed')}${stat('Waiting for closure', by('valued'), 'valued, not yet closed')}${stat('Disbursed', by('closed_disbursed'), `${by('closed_not_interested')} not interested`)}</div>
+  <div class="grid grid-cols-2 md:grid-cols-4 gap-4 mb-5">${stat('Avg valuation to closure', mins(avgMs(list, 'valuedAt', 'closedAt')), 'valued to case closed')}${stat('Avg total turnaround', mins(avgMs(list, 'requestedAt', 'closedAt')), 'request to case closed')}${stat('Waiting for closure', by('valued'), 'valued, not yet closed')}${stat('Disbursed', by('closed_disbursed'), `${by('closed_not_interested')} not interested · ${by('closed_rejected')} rejected`)}</div>
+  <div class="grid grid-cols-2 md:grid-cols-4 gap-4 mb-5">${stat('Declined by valuers', by('rejected'))}${stat('Cancelled by valuers', by('cancelled_by_valuer'), 'after accepting')}${stat('Cancelled by branches', by('cancelled_by_glo'), `${list.filter(b => b.noShow).length} because the valuer did not arrive`)}${stat('Late arrivals', list.filter(b => b.lateByMins > (cache.settings.lateGraceMins || 0)).length, `more than ${cache.settings.lateGraceMins || 0} min past ETA`)}</div>
   <div class="card p-3 mb-5"><div class="flex justify-between text-xs text-slate-400 mb-2 px-1"><span>Live network map · ${esc(cache.branches[0]?.city || '')}</span><span><span style="color:#10b981">●</span> available <span style="color:#eab308">●</span> on a job <span style="color:#22d3ee">●</span> en route <span style="color:#64748b">●</span> offline</span></div><div id="ho-map" class="h-96 rounded-lg overflow-hidden"></div></div>
   <div class="card p-5"><h3 class="font-bold mb-3 text-sm">Latest bookings</h3>${table(['Booking', 'Branch', 'LAN · Ref ID', 'Valuer', 'Status', 'Valuation'], bookingRows(list.slice(0, 8), [C.id, C.branch, C.lan, C.valuer, C.status, C.value]))}</div>`;
   if (!cache.branches.length) return;
@@ -870,8 +935,10 @@ async function viewHoOverview() {
   const tick = () => enRoute.forEach(async b => { const t = await api(`/bookings/${b.bookingId}/track`).catch(() => null); const mk = markers[b.valuerSysId]; if (t && mk) { mk.setLatLng([t.valuer.lat, t.valuer.lng]); mk.setIcon(dot('#22d3ee', 14)); } });
   if (enRoute.length) { tick(); trackTimers.push(setInterval(tick, 3000)); }
 }
-window.resetDemo = () => openModal('Reset demo data?', `<form class="space-y-3"><p class="text-sm text-slate-300">This deletes all branches, users, valuers, bookings, ratings and settings, and recreates the demo set: 5 branches, 10 GLOs, 3 agencies, 20 valuers. All passwords become demo123. This cannot be undone.</p><p class="form-err text-xs text-red-400 hidden"></p><button type="submit" class="btn w-full bg-red-600 hover:bg-red-700 py-2.5">Delete everything and reset</button></form>`,
-  async () => { await api('/admin/reset-demo', { method: 'POST' }); toast('Demo data reset', '5 branches, 10 GLOs, 3 agencies and 20 valuers created.', 'completed'); refresh(); });
+window.addSamples = () => openModal('Add 100 sample cases?', `<form class="space-y-3"><p class="text-sm text-slate-300">Adds about a month of made-up bookings for the demo: mostly disbursed cases, plus not-interested and rejected ones, declines, cancellations, late arrivals, a valuer with a high share at one branch and a blocked valuer. Nothing existing is deleted. Sample cases have made-up LANs and customer names.</p><p class="form-err text-xs text-red-400 hidden"></p><button type="submit" class="btn w-full bg-blue-600 hover:bg-blue-700 py-2.5">Add sample cases</button></form>`,
+  async () => { const r = await api('/admin/sample-cases', { method: 'POST', body: { count: 100 } }); toast('Sample cases added', `${r.created} bookings added.`, 'completed'); refresh(); });
+window.resetDemo = () => openModal('Reset demo data?', `<form class="space-y-3"><p class="text-sm text-slate-300">This deletes all branches, users, valuers, bookings, ratings and settings, and recreates the demo set: 5 branches, 10 GLOs, 3 agencies, 20 valuers and about 100 sample cases from the last month. All passwords become demo123. This cannot be undone.</p><p class="form-err text-xs text-red-400 hidden"></p><button type="submit" class="btn w-full bg-red-600 hover:bg-red-700 py-2.5">Delete everything and reset</button></form>`,
+  async () => { const r = await api('/admin/reset-demo', { method: 'POST' }); toast('Demo data reset', `5 branches, 10 GLOs, 3 agencies, 20 valuers and ${r.sampleCases} sample cases created.`, 'completed'); refresh(); });
 async function viewHoBookings() {
   const list = await api('/bookings');
   const shown = applyDateFilter(list);
@@ -888,15 +955,21 @@ async function viewCompliance() {
   const skippedRows = risk.skipped.map(s => `<tr class="border-t border-slate-800"><td>${time(s.requestedAt)}<div class="text-[10px] font-mono text-slate-500">${esc(s.refId)}</div></td><td>${esc(branchName(s.branchCode))}</td><td>${esc(s.gloId)}</td><td>${esc(valuerName(s.valuerSysId))} <span class="text-slate-500">(${s.distanceKm} km)</span></td><td>${esc(valuerName(s.nearestValuerSysId))} <span class="text-slate-500">(${s.nearestDistanceKm} km)</span></td><td class="text-red-300 font-semibold">#${s.pickedRank}</td></tr>`).join('');
   const flagged = ratings.filter(r => r.rejectionsCount > 0).sort((x, y) => y.rejectionsCount - x.rejectionsCount);
   const blocked = cache.valuers.filter(v => v.blacklistedBranchCodes?.length);
+  const lateRows = risk.late.map(b => `<tr class="border-t border-slate-800"><td>${time(b.requestedAt)}<div class="text-[10px] font-mono text-slate-500">${esc(b.refId)}</div></td><td>${esc(branchName(b.branchCode))}</td><td>${esc(valuerName(b.valuerSysId))}<div class="text-[10px] text-slate-500">${esc(agencyName(b.agencyId))}</div></td><td>${esc(b.etaMins)} min</td><td class="text-amber-300 font-semibold">${esc(b.lateByMins)} min late</td></tr>`).join('');
+  const cancelRows = risk.cancellations.map(b => `<tr class="border-t border-slate-800"><td>${time(b.cancelledAt || b.requestedAt)}<div class="text-[10px] font-mono text-slate-500">${esc(b.refId)}</div></td><td>${esc(branchName(b.branchCode))}</td><td>${esc(valuerName(b.valuerSysId))}</td><td>${b.status === 'cancelled_by_valuer' ? 'Valuer' : 'Branch'}${b.noShow ? ' <span class="text-red-300">· no-show</span>' : ''}</td><td class="text-slate-300">${esc(b.cancelReason || '')}</td></tr>`).join('');
   $('view').innerHTML = `${dateFilterBar([], 0, null, false)}
-  <div class="grid grid-cols-2 md:grid-cols-4 gap-4 mb-5">${stat('Nearest valuer picked', risk.nearestPickedPct == null ? '—' : risk.nearestPickedPct + '%', `${risk.rankedCount} bookings checked`)}${stat('Nearest skipped', risk.skipped.length, 'GLO picked someone further away')}${stat('Concentration flags', flaggedCount, `valuers above ${max}% of a branch's cases`)}${stat('Blocked valuer–branch pairs', blocked.reduce((n, v) => n + v.blacklistedBranchCodes.length, 0), '3+ declines')}</div>
+  <div class="grid grid-cols-2 md:grid-cols-4 gap-4 mb-5">${stat('Arrived on time', risk.onTimePct == null ? '—' : risk.onTimePct + '%', `within ${risk.lateGraceMins} min of the promised ETA`)}${stat('Late arrivals', risk.late.length)}${stat('Cancelled by valuers', risk.cancellations.filter(b => b.status === 'cancelled_by_valuer').length, 'after accepting')}${stat('No-shows', risk.cancellations.filter(b => b.noShow).length, 'branch cancelled, valuer did not arrive')}</div>
+  <div class="grid grid-cols-2 md:grid-cols-4 gap-4 mb-5">${stat('Nearest valuer picked', risk.nearestPickedPct == null ? '—' : risk.nearestPickedPct + '%', `${risk.rankedCount} bookings checked`)}${stat('Nearest skipped', risk.skipped.length, 'GLO picked someone further away')}${stat('Concentration flags', flaggedCount, `valuers above ${max}% of a branch's cases`)}${stat('Blocked valuer–branch pairs', blocked.reduce((n, v) => n + v.blacklistedBranchCodes.length, 0), `${cache.settings.blockAfterDeclines || 3}+ declines`)}</div>
   <div class="grid lg:grid-cols-2 gap-5 mb-5">
     <div class="card p-4"><h3 class="font-bold text-sm mb-1">Valuer concentration by branch</h3><p class="text-[11px] text-slate-500 mb-3">Share of each branch's cases handled by each valuer. Red is above the ${max}% limit set in Onboarding, Settings.</p><div class="space-y-3 max-h-[480px] overflow-y-auto">${conc}</div></div>
     <div class="card p-4"><h3 class="font-bold text-sm mb-1">Bookings where the nearest valuer was skipped</h3><p class="text-[11px] text-slate-500 mb-3">Manual selection is allowed; this shows when the GLO picked someone other than the nearest available valuer.</p>${table(['When', 'Branch', 'GLO', 'Picked', 'Nearest available', 'Rank'], skippedRows || '<tr><td colspan="6" class="text-center text-slate-500 italic py-6">None in this period.</td></tr>')}</div></div>
+  <div class="grid lg:grid-cols-2 gap-5 mb-5">
+    <div class="card p-4"><h3 class="font-bold text-sm mb-1">Late arrivals</h3><p class="text-[11px] text-slate-500 mb-3">Valuers who checked in more than ${esc(risk.lateGraceMins)} min after the time they promised. The grace period is set in Onboarding, Settings.</p><div class="max-h-[360px] overflow-y-auto">${table(['When', 'Branch', 'Valuer', 'Promised', 'Arrived'], lateRows || '<tr><td colspan="5" class="text-center text-slate-500 italic py-6">None in this period.</td></tr>')}</div></div>
+    <div class="card p-4"><h3 class="font-bold text-sm mb-1">Cancellations</h3><p class="text-[11px] text-slate-500 mb-3">Bookings cancelled after they were sent, by the valuer or by the branch.</p><div class="max-h-[360px] overflow-y-auto">${table(['When', 'Branch', 'Valuer', 'Cancelled by', 'Reason'], cancelRows || '<tr><td colspan="5" class="text-center text-slate-500 italic py-6">None in this period.</td></tr>')}</div></div></div>
   <div class="grid lg:grid-cols-3 gap-5">
-    <div class="card p-4"><h3 class="font-bold text-sm mb-1">Declines by valuer</h3><p class="text-[11px] text-slate-500 mb-3">3 or more declines blocks the valuer for that branch.</p><div class="space-y-1.5 text-xs">${flagged.map(r => `<div class="flex justify-between p-2 rounded bg-slate-950 border ${r.rejectionsCount >= 3 ? 'border-red-500/40 text-red-300' : 'border-slate-800'}"><span>${esc(r.name)} <span class="font-mono text-slate-500">${esc(r.sysId)}</span></span><span class="font-bold">${r.rejectionsCount}</span></div>`).join('') || '<p class="text-slate-500 italic">No declines yet.</p>'}</div></div>
+    <div class="card p-4"><h3 class="font-bold text-sm mb-1">Declines by valuer</h3><p class="text-[11px] text-slate-500 mb-3">Declines plus cancellations after accepting. ${esc(cache.settings.blockAfterDeclines || 3)} or more blocks the valuer for that branch.</p><div class="space-y-1.5 text-xs">${flagged.map(r => `<div class="flex justify-between p-2 rounded bg-slate-950 border ${r.rejectionsCount >= 3 ? 'border-red-500/40 text-red-300' : 'border-slate-800'}"><span>${esc(r.name)} <span class="font-mono text-slate-500">${esc(r.sysId)}</span></span><span class="font-bold">${r.rejectionsCount}</span></div>`).join('') || '<p class="text-slate-500 italic">No declines yet.</p>'}</div></div>
     <div class="card p-4"><h3 class="font-bold text-sm mb-3">Blocked valuer–branch pairs</h3><div class="space-y-1.5 text-xs">${blocked.map(v => `<div class="p-2 rounded bg-slate-950 border border-red-500/30"><div class="font-semibold">${esc(v.name)}</div><div class="text-slate-400">${v.blacklistedBranchCodes.map(c => esc(branchName(c))).join(', ')}</div></div>`).join('') || '<p class="text-slate-500 italic">None.</p>'}</div></div>
-    <div class="card p-4"><h3 class="font-bold text-sm mb-3">Valuer ratings</h3><div class="space-y-1.5 text-xs max-h-[420px] overflow-y-auto">${ratings.map(r => `<div class="flex justify-between items-center p-2 rounded bg-slate-950 border border-slate-800"><span>${esc(r.name)}<div class="text-[10px] text-slate-500">${esc(agencyName(r.agencyId))}</div></span><span class="text-right">${stars(r.avgRating)}<div class="text-[10px] text-slate-500">${r.ratingCount} ratings</div></span></div>`).join('')}</div></div>
+    <div class="card p-4"><h3 class="font-bold text-sm mb-3">Valuer ratings</h3><div class="space-y-1.5 text-xs max-h-[420px] overflow-y-auto">${ratings.map(r => `<div class="flex justify-between items-center p-2 rounded bg-slate-950 border border-slate-800"><span>${esc(r.name)}<div class="text-[10px] text-slate-500">${esc(agencyName(r.agencyId))}${r.lateCount ? ` · <span class="text-amber-300">${r.lateCount} late</span>` : ''}${r.noShowCount ? ` · <span class="text-red-300">${r.noShowCount} no-show</span>` : ''}</div></span><span class="text-right">${stars(r.avgRating)}<div class="text-[10px] text-slate-500">${r.ratingCount} ratings</div></span></div>`).join('')}</div></div>
   </div>`;
 }
 
@@ -932,10 +1005,11 @@ async function viewOnboarding() {
   if (hoSub === 'agencies') body = `<div class="grid lg:grid-cols-2 gap-5"><form id="agency-form" class="card p-5 space-y-2.5"><div class="font-bold text-sm">Add a valuer agency</div>
       <div class="grid sm:grid-cols-2 gap-2.5">${f('agencyId', 'Agency ID (leave blank to auto-generate)', `${s.agencyIdPrefix}04`)}${f('agencyName', 'Agency name', '', true)}${f('gstin', 'GSTIN', '29ABCDE1234F1Z5')}${f('pan', 'PAN', 'ABCDE1234F')}${f('officerName', 'Nodal officer name')}${f('contactMobile', 'Nodal officer mobile')}${f('email', 'Nodal officer email', '', false, 'email')}${f('cities', 'Cities / areas served, comma separated', 'Bengaluru')}</div>
       <div><label class="lbl">Address</label><textarea name="address" data-keep rows="2" class="inp"></textarea></div>
-      ${payoutFields({})}${fileIn('agreementDoc', 'Agreement (PDF or image, up to 2 MB)')}
+      ${payoutFields({})}<div class="grid sm:grid-cols-2 gap-2.5">${fileIn('agreementDoc', 'Agreement (PDF or image, up to 2 MB)')}<div><label class="lbl">Contract expiry date</label><input name="contractExpiry" data-keep type="date" class="inp"></div></div>
       <p class="form-err text-xs text-red-400 hidden"></p><button class="btn w-full bg-blue-600 hover:bg-blue-700 py-2.5">Add agency</button><p class="text-[11px] text-slate-500">The agency logs in with its ID and the password <span class="font-mono">demo123</span>.</p></form>
     ${subList('Agencies', cache.agencies.map(a => `<div class="p-2 rounded bg-slate-950 border border-slate-800 space-y-1"><div class="flex justify-between"><span class="font-semibold">${esc(a.agencyName)}</span><span class="font-mono text-slate-500">${esc(a.agencyId)}</span></div>
       <div class="text-[10px] text-slate-400">GSTIN ${esc(a.gstin || '—')} · PAN ${esc(a.pan || '—')} · ${esc(a.officerName || '')} ${esc(a.contactMobile || '')}</div><div class="text-[10px] text-slate-400">Serves: ${esc((a.cities || []).join(', ') || 'Any')} · ${cache.valuers.filter(v => v.agencyId === a.agencyId).length} valuers</div>
+      <div class="text-[10px]">${contractBadge(a)} · <button class="underline text-blue-300" onclick="renewContract('${esc(a.agencyId)}')">${a.contractExpiry ? 'Renew' : 'Set date'}</button></div>
       <div class="text-[10px] text-slate-400">${esc(describePayout(a.payout))} · <button class="underline" onclick="editPayout('${esc(a.agencyId)}')">Edit payout grid</button>${a.hasAgreement ? ` · <button class="underline text-blue-300" onclick="openDoc('agency','${esc(a.agencyId)}','agreementDoc','Agreement: ${esc(a.agencyName)}')">Agreement</button>` : ''}</div></div>`))}</div>`;
   if (hoSub === 'valuers') { const ratings = await api('/ratings'); body = `<div class="card p-5 mb-5"><div class="font-bold text-sm mb-3">All valuers</div>${valuerTable(cache.valuers, ratings, 'ho')}</div><div class="card p-5 max-w-3xl"><div class="font-bold text-sm mb-3">Add a valuer</div>${valuerForm(false)}</div>`; }
   if (hoSub === 'approvals') body = `<div class="card p-5"><div class="font-bold text-sm mb-1">Valuers waiting for approval</div><p class="text-xs text-slate-400 mb-4">Added by agencies. Check the KYC copy and authority letter, then approve or reject.</p>
@@ -946,6 +1020,10 @@ async function viewOnboarding() {
   if (hoSub === 'settings') body = `<form id="settings-form" class="card p-5 space-y-4 max-w-2xl"><div class="font-bold text-sm">Bank settings</div>
     <div><label class="lbl">Who adds new valuers</label><div class="space-y-1 text-sm"><label class="flex gap-2"><input type="radio" name="approvalMode" value="agency_with_ho_approval" ${s.approvalMode !== 'ho_only' ? 'checked' : ''}> Agencies add valuers, head office approves (maker-checker)</label><label class="flex gap-2"><input type="radio" name="approvalMode" value="ho_only" ${s.approvalMode === 'ho_only' ? 'checked' : ''}> Only head office adds valuers</label></div></div>
     <div class="grid sm:grid-cols-3 gap-3"><div><label class="lbl">Risk flag: max share of a branch's cases per valuer (%)</label><input name="maxValuerSharePct" data-keep type="number" min="1" max="100" class="inp" value="${esc(s.maxValuerSharePct)}"></div><div><label class="lbl">Valuer ID prefix</label><input name="valuerIdPrefix" data-keep class="inp" value="${esc(s.valuerIdPrefix)}"></div><div><label class="lbl">Agency ID prefix</label><input name="agencyIdPrefix" data-keep class="inp" value="${esc(s.agencyIdPrefix)}"></div></div>
+    <div class="grid sm:grid-cols-2 gap-3"><div><label class="lbl">Pause a valuer after a decline or cancellation (hours, 0 = no pause)</label><input name="declineCooldownHours" data-keep type="number" min="0" max="168" step="0.5" class="inp" value="${esc(s.declineCooldownHours ?? 24)}"></div>
+      <div><label class="lbl">Block a valuer for a branch after this many declines</label><input name="blockAfterDeclines" data-keep type="number" min="1" max="50" class="inp" value="${esc(s.blockAfterDeclines ?? 3)}"></div>
+      <div><label class="lbl">Arrival counts as late after the ETA plus (minutes)</label><input name="lateGraceMins" data-keep type="number" min="0" max="240" class="inp" value="${esc(s.lateGraceMins ?? 10)}"></div>
+      <div><label class="lbl">Alert head office before an agency contract ends (days)</label><input name="contractAlertDays" data-keep type="number" min="1" max="365" class="inp" value="${esc(s.contractAlertDays ?? 60)}"></div></div>
     <div><div class="text-[11px] text-slate-400 mb-1">Independent valuers are paid using this grid:</div>${payoutFields(s.independentPayout || {})}</div>
     <p class="form-err text-xs text-red-400 hidden"></p><button class="btn bg-blue-600 hover:bg-blue-700 py-2.5 px-6">Save settings</button></form>`;
   $('view').innerHTML = nav + body;
@@ -954,7 +1032,7 @@ async function viewOnboarding() {
   wireSimpleForm('agency-form', '/agencies', async (fd, form) => { const d = Object.fromEntries([...fd.entries()].filter(([k, v]) => typeof v === 'string' && !k.startsWith('payout.'))); d.payout = readPayout(fd); d.agreementDoc = await readFile(form.agreementDoc.files[0], 'Agreement'); d.agreementName = form.agreementDoc.files[0]?.name; return d; }, r => `${r.agencyName} (${r.agencyId}) added.`);
   wireValuerForm(() => refresh());
   const sf = $('settings-form');
-  if (sf) sf.onsubmit = async e => { e.preventDefault(); const err = sf.querySelector('.form-err'); err.classList.add('hidden'); try { const fd = new FormData(sf); await api('/settings', { method: 'PUT', body: { approvalMode: fd.get('approvalMode'), maxValuerSharePct: fd.get('maxValuerSharePct'), valuerIdPrefix: fd.get('valuerIdPrefix'), agencyIdPrefix: fd.get('agencyIdPrefix'), independentPayout: readPayout(fd) } }); toast('Saved', 'Settings updated.', 'completed'); refresh(); } catch (ex) { err.textContent = ex.message; err.classList.remove('hidden'); } };
+  if (sf) sf.onsubmit = async e => { e.preventDefault(); const err = sf.querySelector('.form-err'); err.classList.add('hidden'); try { const fd = new FormData(sf); await api('/settings', { method: 'PUT', body: { approvalMode: fd.get('approvalMode'), maxValuerSharePct: fd.get('maxValuerSharePct'), valuerIdPrefix: fd.get('valuerIdPrefix'), agencyIdPrefix: fd.get('agencyIdPrefix'), declineCooldownHours: fd.get('declineCooldownHours'), blockAfterDeclines: fd.get('blockAfterDeclines'), lateGraceMins: fd.get('lateGraceMins'), contractAlertDays: fd.get('contractAlertDays'), independentPayout: readPayout(fd) } }); toast('Saved', 'Settings updated.', 'completed'); refresh(); } catch (ex) { err.textContent = ex.message; err.classList.remove('hidden'); } };
 }
 window.approveValuer = async id => { try { await api(`/valuers/${encodeURIComponent(id)}/approve`, { method: 'POST' }); toast('Approved', `${valuerName(id)} is now visible to branches.`, 'approved'); refresh(); } catch (e) { toast('Not approved', e.message, 'rejected'); } };
 window.rejectValuer = id => openModal('Reject valuer', `<form class="space-y-3"><div><label class="lbl">Reason (sent to the agency)</label><input name="reason" class="inp" placeholder="e.g. KYC copy unclear" required></div><p class="form-err text-xs text-red-400 hidden"></p><button type="submit" class="btn w-full bg-red-600 hover:bg-red-700 py-2.5">Reject</button></form>`,
