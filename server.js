@@ -30,6 +30,7 @@ const payoutSchema = new mongoose.Schema({
   mode: { type: String, default: 'per_case' }, // per_case | percent | slab
   disbursedPerCase: { type: Number, default: 0 }, // flat fee for a disbursed case (per_case mode)
   notInterestedPerCase: { type: Number, default: 0 }, // flat fee when the customer did not take the loan (all modes)
+  rejectedPerCase: Number, // flat fee when the bank rejected the loan (all modes); blank = same as not interested
   percent: { type: Number, default: 0 }, // % of disbursed loan amount (percent mode)
   slabs: { type: [{ upTo: Number, amount: Number }], default: [] } // fee by loan amount band (slab mode)
 }, { _id: false });
@@ -40,7 +41,11 @@ const settingsSchema = new mongoose.Schema({
   maxValuerSharePct: { type: Number, default: 30 }, // risk flag when one valuer does more than this share of a branch's cases
   valuerIdPrefix: { type: String, default: 'VAL' },
   agencyIdPrefix: { type: String, default: 'AG' },
-  independentPayout: { type: payoutSchema, default: () => ({}) }
+  independentPayout: { type: payoutSchema, default: () => ({}) },
+  declineCooldownHours: { type: Number, default: 24 }, // a valuer who declines or cancels is paused for new requests this long
+  blockAfterDeclines: { type: Number, default: 3 }, // declines/cancellations before a valuer is blocked for that branch
+  lateGraceMins: { type: Number, default: 10 }, // arrival counts as late when this many minutes past the promised ETA
+  contractAlertDays: { type: Number, default: 60 } // warn head office this many days before an agency contract expires
 }, { collection: 'Settings' });
 const Settings = mongoose.model('Settings', settingsSchema);
 
@@ -81,6 +86,7 @@ const agencySchema = new mongoose.Schema({
   payout: { type: payoutSchema, default: () => ({}) },
   agreementDoc: String,
   agreementName: String,
+  contractExpiry: Date, // head office is alerted before this date
   active: { type: Boolean, default: true },
   passwordHash: String
 }, { collection: 'Valuer Agency' });
@@ -111,7 +117,11 @@ const valuerSchema = new mongoose.Schema({
   kycDoc: String, // uploaded KYC copy (data URL)
   authorityLetter: String, // agency authority letter (data URL)
   ekyc: { status: { type: String, default: 'none' }, panMasked: String, aadhaarLast4: String, at: Date },
-  rejectionsCount: { type: Number, default: 0 },
+  rejectionsCount: { type: Number, default: 0 }, // declines + cancellations after accepting
+  pausedUntil: Date, // not offered new requests until then (after a decline or cancellation)
+  previousSysIds: { type: [String], default: [] }, // earlier IDs of the same person (moved between agencies)
+  previousAgencies: { type: [String], default: [] },
+  movedToSysId: String, // set on the old record when the person was re-added under another agency
   blacklistedBranchCodes: { type: [String], default: [] },
   facePhoto: String,
   faceDescriptor: [Number],
@@ -136,11 +146,13 @@ const bookingSchema = new mongoose.Schema({
   valuerSysId: String,
   agencyId: String,
   lan: String, // loan account / application number: optional at booking, required at closure
+  customerName: String, // optional, depending on the bank's information-security policy
   distanceKm: Number,
   pickedRank: Number, // 1 = GLO picked the nearest available valuer
   nearestValuerSysId: String,
   nearestDistanceKm: Number,
-  // requested | accepted (en route) | arrived | in_progress | valued | closed_disbursed | closed_not_interested | rejected
+  // requested | accepted (en route) | arrived | in_progress | valued | closed_disbursed | closed_not_interested | closed_rejected
+  // | rejected (valuer declined) | cancelled_by_valuer | cancelled_by_glo
   status: { type: String, default: 'requested' },
   etaMins: Number,
   startLat: Number, startLng: Number,
@@ -152,6 +164,8 @@ const bookingSchema = new mongoose.Schema({
   stoneWeightG: Number,
   netWeightG: Number,
   karat: Number,
+  preciousStones: { type: [{ type: { type: String }, weightCt: Number }], default: [] }, // recorded for audit/auction, not lent against
+  closeReason: String, // optional reason for a rejected / not-interested closure
   loanAmount: Number,
   fee: Number, // agency / valuer payout for this case
   rating: Number,
@@ -165,11 +179,18 @@ const bookingSchema = new mongoose.Schema({
   closedAt: Date, // GLO closed the case
   completedAt: Date, // legacy (v4/v5)
   ratedAt: Date,
+  cancelledAt: Date,
+  cancelledBy: String, // e.g. "valuer:VAL001" or "glo:GLO101"
+  cancelReason: String,
+  noShow: Boolean, // GLO cancelled because the valuer did not arrive
+  lateByMins: Number, // minutes past the promised ETA at check-in (0 = on time)
+  lateNotifiedAt: Date,
   checkinPhoto: String,
   faceDistance: Number,
   faceAttempts: { type: Number, default: 0 },
   checkinDistanceM: Number,
-  timestamp: { type: Date, default: Date.now }
+  timestamp: { type: Date, default: Date.now },
+  sample: Boolean // generated demo history
 }, { collection: 'Booking' });
 const Booking = mongoose.model('Booking', bookingSchema);
 
@@ -259,6 +280,12 @@ async function nextId(Model, field, prefix, width) {
 const tag = b => b.lan ? `${b.refId || b.bookingId}, LAN ${b.lan}` : (b.refId || b.bookingId);
 const num = v => { const n = Number(String(v ?? '').replace(/[^0-9.]/g, '')); return isFinite(n) ? n : NaN; };
 const list = v => (Array.isArray(v) ? v : String(v || '').split(/[,;|]/)).map(s => String(s).trim()).filter(Boolean);
+function dateField(v, label) {
+  if (v == null || v === '') return undefined;
+  const d = new Date(/^\d{4}-\d{2}-\d{2}$/.test(String(v)) ? v + 'T00:00:00+05:30' : v);
+  if (isNaN(d)) throw new HttpError(400, `${label} is not a valid date.`);
+  return d;
+}
 function fileField(v, label) {
   if (!v) return undefined;
   if (typeof v !== 'string' || !/^data:(image\/(png|jpe?g|webp)|application\/pdf);base64,/.test(v)) throw new HttpError(400, `${label} must be a PDF or image file.`);
@@ -275,12 +302,14 @@ function cleanPayout(p = {}) {
   const slabs = (Array.isArray(p.slabs) ? p.slabs : []).map(s => ({ upTo: num(s.upTo), amount: num(s.amount) }))
     .filter(s => s.upTo > 0 && s.amount >= 0).sort((a, b) => a.upTo - b.upTo);
   if (mode === 'slab' && !slabs.length) throw new HttpError(400, 'Add at least one slab (loan amount up to, fee).');
-  return { mode, disbursedPerCase: num(p.disbursedPerCase) || 0, notInterestedPerCase: num(p.notInterestedPerCase) || 0, percent: num(p.percent) || 0, slabs };
+  const rej = p.rejectedPerCase === '' || p.rejectedPerCase == null ? null : num(p.rejectedPerCase);
+  return { mode, disbursedPerCase: num(p.disbursedPerCase) || 0, notInterestedPerCase: num(p.notInterestedPerCase) || 0, rejectedPerCase: rej >= 0 ? rej : null, percent: num(p.percent) || 0, slabs };
 }
 // Fee for one closed case, from the agency's payout grid (or the independent-valuer grid)
 function computeFee(p, outcome, loanAmount) {
   if (!p) return 0;
   if (outcome === 'not_interested') return p.notInterestedPerCase || 0;
+  if (outcome === 'rejected') return p.rejectedPerCase != null ? p.rejectedPerCase : (p.notInterestedPerCase || 0);
   if (p.mode === 'percent') return Math.round((loanAmount || 0) * (p.percent || 0) / 100);
   if (p.mode === 'slab') {
     const slabs = [...(p.slabs || [])].sort((a, b) => a.upTo - b.upTo);
@@ -296,6 +325,16 @@ function servesBranch(v, branch) {
   return true;
 }
 const bookable = v => v.approval !== 'pending' && v.approval !== 'rejected' && v.active !== false;
+const isPaused = v => v.pausedUntil && new Date(v.pausedUntil) > new Date();
+// Same person? Compare KYC ID number and mobile number, ignoring spaces and the +91 prefix
+const kycKey = v => String(v || '').toUpperCase().replace(/[^A-Z0-9]/g, '');
+const mobileKey = v => { const d = String(v || '').replace(/\D/g, ''); return d.length >= 10 ? d.slice(-10) : ''; };
+async function findSamePerson(b, exceptSysId) {
+  const k = kycKey(b.kycIdNumber), m = mobileKey(b.contactMobile);
+  if (!k && !m) return [];
+  return (await Valuer.find({})).filter(v => v.sysId !== exceptSysId && ((k && kycKey(v.kycIdNumber) === k) || (m && mobileKey(v.contactMobile) === m)));
+}
+async function agencyLabel(id) { if (!id) return 'as an independent valuer'; const a = await Agency.findOne({ agencyId: id }); return `with ${a ? a.agencyName : id}`; }
 const FACE_MATCH_THRESHOLD = 0.5; // lower = stricter; same person is typically 0.2-0.45
 function faceDistance(a, b) {
   if (!Array.isArray(a) || !Array.isArray(b) || a.length !== 128 || b.length !== 128) return null;
@@ -315,12 +354,12 @@ function currentPosition(b, v, branch) {
   return { lat: b.startLat + (bLat - b.startLat) * e, lng: b.startLng + (bLng - b.startLng) * e, progress: p };
 }
 // Available valuers for a branch, nearest first, as the GLO sees them
-async function candidatesFor(branch, gloId) {
+async function candidatesFor(branch) {
   const [bLng, bLat] = branch.location.coordinates;
-  const rejectedBy = await Booking.distinct('valuerSysId', { gloId, status: 'rejected' });
-  const valuers = (await Valuer.find({ sysId: { $nin: rejectedBy } })).filter(v => bookable(v) && servesBranch(v, branch));
+  const all = (await Valuer.find({})).filter(v => bookable(v) && servesBranch(v, branch));
+  const valuers = all.filter(v => !isPaused(v));
   return {
-    hidden: rejectedBy.length,
+    hidden: all.length - valuers.length,
     list: valuers.map(v => ({ v, distanceKm: km(bLat, bLng, v.lat, v.lng), blacklisted: v.blacklistedBranchCodes.includes(branch.branchCode) })).sort((a, b) => a.distanceKm - b.distanceKm)
   };
 }
@@ -356,6 +395,11 @@ app.put('/api/settings', auth('ho'), wrap(async (req, res) => {
   if (b.valuerIdPrefix) s.valuerIdPrefix = String(b.valuerIdPrefix).replace(/[^A-Za-z]/g, '').toUpperCase().slice(0, 6) || 'VAL';
   if (b.agencyIdPrefix) s.agencyIdPrefix = String(b.agencyIdPrefix).replace(/[^A-Za-z]/g, '').toUpperCase().slice(0, 6) || 'AG';
   if (b.independentPayout) s.independentPayout = cleanPayout(b.independentPayout);
+  const setNum = (k, label, min, max) => { if (b[k] == null || b[k] === '') return; const v = num(b[k]); if (!(v >= min && v <= max)) throw new HttpError(400, `${label} must be between ${min} and ${max}.`); s[k] = v; };
+  setNum('declineCooldownHours', 'Pause after a decline (hours)', 0, 168);
+  setNum('blockAfterDeclines', 'Declines before blocking', 1, 50);
+  setNum('lateGraceMins', 'Late arrival grace (minutes)', 0, 240);
+  setNum('contractAlertDays', 'Contract alert (days)', 1, 365);
   await s.save();
   res.json(s);
 }));
@@ -401,7 +445,7 @@ app.post('/api/agencies', auth('ho'), wrap(async (req, res) => {
   const a = await Agency.create({
     agencyId, agencyName: b.agencyName, officerName: b.officerName, contactMobile: b.contactMobile, email: b.email,
     gstin: String(b.gstin || '').toUpperCase(), pan: String(b.pan || '').toUpperCase(), address: b.address, cities: list(b.cities),
-    payout: cleanPayout(b.payout), agreementDoc: fileField(b.agreementDoc, 'Agreement'), agreementName: b.agreementName,
+    payout: cleanPayout(b.payout), agreementDoc: fileField(b.agreementDoc, 'Agreement'), agreementName: b.agreementName, contractExpiry: dateField(b.contractExpiry, 'Contract expiry date'),
     passwordHash: hashPassword(b.password || DEFAULT_PASSWORD)
   });
   res.status(201).json(strip(a));
@@ -413,6 +457,17 @@ app.put('/api/agencies/:id/payout', auth('ho'), wrap(async (req, res) => {
   res.json(strip(a));
 }));
 
+app.put('/api/agencies/:id/contract', auth('ho'), wrap(async (req, res) => {
+  const a = await Agency.findOne({ agencyId: req.params.id });
+  if (!a) throw new HttpError(404, 'Agency not found.');
+  const d = dateField(req.body.contractExpiry, 'Contract expiry date');
+  if (!d) throw new HttpError(400, 'Enter the new contract expiry date.');
+  a.contractExpiry = d;
+  if (req.body.agreementDoc) { a.agreementDoc = fileField(req.body.agreementDoc, 'Agreement'); a.agreementName = req.body.agreementName; }
+  await a.save();
+  res.json(strip(a));
+}));
+
 // ---------- Onboarding: valuers (HO, or agency with HO approval) ----------
 async function createValuer(user, b, s) {
   if (user.role === 'agency' && s.approvalMode === 'ho_only') throw new HttpError(403, 'Your bank adds valuers through head office. Please send the details to head office.');
@@ -421,9 +476,16 @@ async function createValuer(user, b, s) {
   if (!(lat > -90 && lat < 90 && lng > -180 && lng < 180) || (!lat && !lng)) throw new HttpError(400, `Base location missing for ${b.name}. Enter an address and press Locate, or give latitude and longitude.`);
   const agencyId = user.role === 'agency' ? user.id : (b.agencyId || null);
   if (agencyId && !(await Agency.findOne({ agencyId }))) throw new HttpError(400, `Agency ${agencyId} not found.`);
+  // One person, one agency at a time: refuse if the same KYC ID or mobile is already active elsewhere
+  const same = await findSamePerson(b);
+  const live = same.find(v => v.active !== false && v.approval !== 'rejected');
+  if (live) throw new HttpError(409, `${b.name} looks like ${live.name} (${live.sysId}), already registered ${await agencyLabel(live.agencyId)} (same ${kycKey(b.kycIdNumber) && kycKey(live.kycIdNumber) === kycKey(b.kycIdNumber) ? 'KYC ID' : 'mobile number'}). A valuer can be with only one agency at a time; that agency or head office must disengage them first.`);
+  const earlier = same.filter(v => v.active === false).sort((x, y) => new Date(x.disengagedAt || 0) - new Date(y.disengagedAt || 0));
   const sysId = String(b.sysId || '').trim() || await nextId(Valuer, 'sysId', s.valuerIdPrefix, 3);
   const pending = user.role === 'agency' && s.approvalMode === 'agency_with_ho_approval';
-  return Valuer.create({
+  const created = await Valuer.create({
+    previousSysIds: [...new Set(earlier.flatMap(v => [...(v.previousSysIds || []), v.sysId]))],
+    previousAgencies: [...new Set(earlier.flatMap(v => [...(v.previousAgencies || []), v.agencyId || 'INDEPENDENT']))],
     sysId, name: String(b.name).trim(), contactMobile: b.contactMobile, email: b.email, baseAddress: b.baseAddress, lat, lng, agencyId,
     branchCodes: list(b.branchCodes), cities: list(b.cities), kycIdType: b.kycIdType, kycIdNumber: b.kycIdNumber,
     kycDoc: fileField(b.kycDoc, 'KYC copy'), authorityLetter: fileField(b.authorityLetter, 'Authority letter'),
@@ -431,6 +493,8 @@ async function createValuer(user, b, s) {
     approvedBy: pending ? undefined : `${user.role}:${user.id}`, approvedAt: pending ? undefined : new Date(),
     passwordHash: hashPassword(b.password || DEFAULT_PASSWORD)
   });
+  for (const v of earlier) await Valuer.updateOne({ sysId: v.sysId }, { movedToSysId: sysId });
+  return created;
 }
 app.post('/api/valuers', auth('ho', 'agency'), wrap(async (req, res) => {
   const s = await getSettings();
@@ -447,6 +511,7 @@ app.post('/api/valuers/bulk', auth('ho', 'agency'), wrap(async (req, res) => {
   for (let i = 0; i < rows.length; i++) {
     try { created.push(strip(await createValuer(req.user, rows[i], s)).sysId); }
     catch (e) { errors.push({ row: i + 2, name: rows[i].name || '', message: e.code === 11000 ? 'This valuer ID already exists.' : e.message }); }
+    // later rows in the same file are checked against the rows already added
   }
   const pending = req.user.role === 'agency' && s.approvalMode === 'agency_with_ho_approval';
   if (created.length && pending) await notify(['ho'], 'approval', 'Valuers waiting for approval', `${req.user.name} uploaded ${created.length} valuers. Review them under Onboarding, Approvals.`);
@@ -480,6 +545,8 @@ app.post('/api/valuers/:id/disengage', auth('ho', 'agency'), wrap(async (req, re
 }));
 app.post('/api/valuers/:id/reengage', auth('ho'), wrap(async (req, res) => {
   const v = await valuerForManager(req);
+  const live = (await findSamePerson(v, v.sysId)).find(x => x.active !== false && x.approval !== 'rejected');
+  if (live) throw new HttpError(409, `${v.name} is now registered as ${live.sysId} ${await agencyLabel(live.agencyId)}. Disengage that record first.`);
   v.active = true; v.status = 'available'; v.disengagedReason = undefined; v.disengagedAt = undefined; await v.save();
   res.json(strip(v));
 }));
@@ -493,10 +560,11 @@ app.put('/api/valuers/:id/mapping', auth('ho', 'agency'), wrap(async (req, res) 
 app.get('/api/matches', auth('glo'), wrap(async (req, res) => {
   const branch = await Branch.findOne({ branchCode: req.user.branchCode });
   if (!branch) return res.status(400).json({ message: 'Your branch was not found.' });
-  const c = await candidatesFor(branch, req.user.id);
+  const c = await candidatesFor(branch);
   const rated = await Booking.aggregate([{ $match: { rating: { $gte: 1 } } }, { $group: { _id: '$valuerSysId', avg: { $avg: '$rating' }, n: { $sum: 1 } } }]);
   const ratingMap = Object.fromEntries(rated.map(r => [r._id, r]));
-  res.json({ branch, hiddenAfterRejection: c.hidden, valuers: c.list.map(({ v, distanceKm, blacklisted }) => ({
+  const s = await getSettings();
+  res.json({ branch, hiddenAfterRejection: c.hidden, declineCooldownHours: s.declineCooldownHours, valuers: c.list.map(({ v, distanceKm, blacklisted }) => ({
     ...strip(v), distanceKm, blacklisted, avgRating: ratingMap[v.sysId] ? ratingMap[v.sysId].avg : null, ratingCount: ratingMap[v.sysId] ? ratingMap[v.sysId].n : 0
   })) });
 }));
@@ -513,22 +581,22 @@ app.get('/api/bookings', auth(), wrap(async (req, res) => {
 }));
 
 app.post('/api/bookings', auth('glo'), wrap(async (req, res) => {
-  const { valuerSysId, lan, repeatOf } = req.body;
+  const { valuerSysId, lan, repeatOf, customerName } = req.body;
   const branch = await Branch.findOne({ branchCode: req.user.branchCode });
   if (!branch) throw new HttpError(400, 'Your branch was not found.');
   const v = await Valuer.findOne({ sysId: valuerSysId });
   if (!v || !bookable(v) || !servesBranch(v, branch)) throw new HttpError(400, 'This valuer is not available for your branch.');
-  if (v.status !== 'available') throw new HttpError(400, `${v.name} is not available right now.`);
+  if (v.status !== 'available' || isPaused(v)) throw new HttpError(400, `${v.name} is not available right now.`);
   if (v.blacklistedBranchCodes.includes(branch.branchCode)) throw new HttpError(400, 'This valuer is blocked for your branch.');
   // Record whether the GLO picked the nearest available valuer (for risk & compliance)
-  const c = await candidatesFor(branch, req.user.id);
+  const c = await candidatesFor(branch);
   const avail = c.list.filter(x => x.v.status === 'available' && !x.blacklisted);
   const rank = avail.findIndex(x => x.v.sysId === v.sysId) + 1;
   const [bLng, bLat] = branch.location.coordinates;
   const booking = await Booking.create({
     bookingId: 'BK-' + Math.floor(100000 + Math.random() * 900000), refId: await nextRefId(), repeatOf: repeatOf || undefined,
     branchCode: branch.branchCode, gloId: req.user.id, valuerSysId: v.sysId, agencyId: v.agencyId,
-    lan: String(lan || '').trim(), distanceKm: Math.round(km(bLat, bLng, v.lat, v.lng) * 100) / 100,
+    lan: String(lan || '').trim(), customerName: String(customerName || '').trim().slice(0, 120) || undefined, distanceKm: Math.round(km(bLat, bLng, v.lat, v.lng) * 100) / 100,
     pickedRank: rank || null, nearestValuerSysId: avail[0] && avail[0].v.sysId, nearestDistanceKm: avail[0] && Math.round(avail[0].distanceKm * 100) / 100
   });
   v.status = 'engaged'; await v.save();
@@ -564,10 +632,38 @@ app.post('/api/bookings/:id/reject', auth('valuer'), wrap(async (req, res) => {
   const b = await loadForValuer(req);
   if (b.status !== 'requested') return res.status(400).json({ message: 'This request is no longer open.' });
   b.status = 'rejected'; b.respondedAt = new Date(); await b.save();
-  const v = await Valuer.findOneAndUpdate({ sysId: b.valuerSysId }, { $inc: { rejectionsCount: 1 }, status: 'available' }, { new: true });
-  if (v.rejectionsCount >= 3) await Valuer.updateOne({ sysId: v.sysId }, { $addToSet: { blacklistedBranchCodes: b.branchCode } });
+  await penaliseValuer(b);
   await notify([`glo:${b.gloId}`, b.agencyId && `agency:${b.agencyId}`, 'ho'], 'rejected', 'Valuer declined',
     `${req.user.name} declined ${tag(b)}. Please book another valuer.`, b.bookingId);
+  res.json(b);
+}));
+// A decline or a cancellation after accepting: pause the valuer for new requests, count it, block for the branch past the limit
+async function penaliseValuer(b) {
+  const s = await getSettings();
+  const pausedUntil = s.declineCooldownHours > 0 ? new Date(Date.now() + s.declineCooldownHours * 3600 * 1000) : null;
+  const v = await Valuer.findOneAndUpdate({ sysId: b.valuerSysId }, { $inc: { rejectionsCount: 1 }, status: 'available', pausedUntil }, { new: true });
+  if (v.rejectionsCount >= (s.blockAfterDeclines || 3)) await Valuer.updateOne({ sysId: v.sysId }, { $addToSet: { blacklistedBranchCodes: b.branchCode } });
+  return v;
+}
+const CANCEL_OPEN = { valuer: ['accepted', 'arrived'], glo: ['requested', 'accepted', 'arrived'] };
+// Either side can cancel before the valuation starts. A GLO cancelling because the valuer did not turn up records a no-show.
+app.post('/api/bookings/:id/cancel', auth('valuer', 'glo'), wrap(async (req, res) => {
+  const role = req.user.role;
+  const b = role === 'valuer' ? await loadForValuer(req) : await loadForGlo(req);
+  if (!CANCEL_OPEN[role].includes(b.status)) throw new HttpError(400, role === 'valuer' ? 'You can cancel only after accepting and before the valuation starts.' : 'This booking can no longer be cancelled.');
+  const reason = String(req.body.reason || '').trim().slice(0, 300);
+  if (!reason) throw new HttpError(400, 'Please give a reason for cancelling.');
+  Object.assign(b, { status: role === 'valuer' ? 'cancelled_by_valuer' : 'cancelled_by_glo', cancelledAt: new Date(), cancelledBy: `${role}:${req.user.id}`, cancelReason: reason,
+    noShow: role === 'glo' && /not (arriv|turn|come)|no.?show|late/i.test(reason) });
+  if (!b.respondedAt) b.respondedAt = b.cancelledAt;
+  await b.save();
+  if (role === 'valuer') await penaliseValuer(b);
+  else await Valuer.updateOne({ sysId: b.valuerSysId }, { status: 'available' });
+  const v = await Valuer.findOne({ sysId: b.valuerSysId });
+  if (role === 'valuer') await notify([`glo:${b.gloId}`, b.agencyId && `agency:${b.agencyId}`, 'ho'], 'cancelled', 'Valuer cancelled',
+    `${v.name} cancelled ${tag(b)} after accepting: ${reason}. Please book another valuer.`, b.bookingId);
+  else await notify([`valuer:${b.valuerSysId}`, b.agencyId && `agency:${b.agencyId}`, 'ho'], 'cancelled', 'Booking cancelled by branch',
+    `${req.user.name} cancelled ${tag(b)}${b.noShow ? ' because the valuer had not arrived' : ''}: ${reason}.`, b.bookingId);
   res.json(b);
 }));
 // Valuer submits the valuation: items, weights, optional karat, amount
@@ -581,8 +677,11 @@ app.post('/api/bookings/:id/complete', auth('valuer'), wrap(async (req, res) => 
   if (isNaN(stone) || stone < 0 || stone >= gross) return res.status(400).json({ message: 'Stone weight must be less than the gross weight.' });
   if (karat != null && !(karat >= 1 && karat <= 24)) return res.status(400).json({ message: 'Karat must be between 1 and 24.' });
   if (!(amount > 0)) return res.status(400).json({ message: 'Enter the valuation amount.' });
+  const stones = (Array.isArray(req.body.preciousStones) ? req.body.preciousStones : []).slice(0, 10)
+    .map(x => ({ type: String(x.type || '').trim().slice(0, 40), weightCt: x.weightCt === '' || x.weightCt == null ? null : num(x.weightCt) })).filter(x => x.type && x.type !== 'None');
+  if (stones.some(x => x.weightCt != null && !(x.weightCt > 0 && x.weightCt < 1000))) return res.status(400).json({ message: 'Precious stone weight must be in carats, more than 0.' });
   const net = Math.round((gross - stone) * 1000) / 1000;
-  Object.assign(b, { status: 'valued', valuationAmount: amount, itemCount: items, grossWeightG: gross, stoneWeightG: stone, netWeightG: net, karat, valuedAt: new Date() });
+  Object.assign(b, { status: 'valued', valuationAmount: amount, itemCount: items, grossWeightG: gross, stoneWeightG: stone, netWeightG: net, karat, preciousStones: stones, valuedAt: new Date() });
   await b.save();
   await Valuer.updateOne({ sysId: b.valuerSysId }, { status: 'available' });
   await notify([`glo:${b.gloId}`, b.agencyId && `agency:${b.agencyId}`, 'ho'], 'completed', 'Valuation submitted',
@@ -593,7 +692,7 @@ app.post('/api/bookings/:id/complete', auth('valuer'), wrap(async (req, res) => 
 app.post('/api/bookings/:id/close', auth('glo'), wrap(async (req, res) => {
   const b = await loadForGlo(req);
   if (b.status !== 'valued') throw new HttpError(400, 'Only a valued case can be closed.');
-  const outcome = req.body.outcome === 'not_interested' ? 'not_interested' : 'disbursed';
+  const outcome = ['not_interested', 'rejected'].includes(req.body.outcome) ? req.body.outcome : 'disbursed';
   const lan = String(req.body.lan || b.lan || '').trim();
   if (!lan) throw new HttpError(400, 'Enter the loan account or application number (LAN) to close the case.');
   const loanAmount = outcome === 'disbursed' ? num(req.body.loanAmount) : null;
@@ -601,15 +700,16 @@ app.post('/api/bookings/:id/close', auth('glo'), wrap(async (req, res) => {
   const s = await getSettings();
   const agency = b.agencyId ? await Agency.findOne({ agencyId: b.agencyId }) : null;
   const fee = computeFee(agency ? agency.payout : s.independentPayout, outcome, loanAmount);
-  Object.assign(b, { status: outcome === 'disbursed' ? 'closed_disbursed' : 'closed_not_interested', lan, loanAmount, fee, closedAt: new Date() });
+  Object.assign(b, { status: 'closed_' + outcome, lan, loanAmount, fee, closedAt: new Date(), closeReason: outcome === 'disbursed' ? undefined : String(req.body.reason || '').trim().slice(0, 200) || undefined });
+  if (req.body.customerName) b.customerName = String(req.body.customerName).trim().slice(0, 120);
   await b.save();
   await notify([`valuer:${b.valuerSysId}`, b.agencyId && `agency:${b.agencyId}`, 'ho'], 'closed', 'Case closed',
-    `${req.user.name} closed ${tag(b)}: ${outcome === 'disbursed' ? `loan of ${inr(loanAmount)} disbursed` : 'customer not interested'}. Fee ${inr(fee)}.`, b.bookingId);
+    `${req.user.name} closed ${tag(b)}: ${outcome === 'disbursed' ? `loan of ${inr(loanAmount)} disbursed` : outcome === 'rejected' ? 'loan rejected by the bank' : 'customer not interested'}. Fee ${inr(fee)}.`, b.bookingId);
   res.json(b);
 }));
 app.post('/api/bookings/:id/rate', auth('glo'), wrap(async (req, res) => {
   const b = await loadForGlo(req);
-  if (!['valued', 'closed_disbursed', 'closed_not_interested', 'completed'].includes(b.status)) return res.status(400).json({ message: 'You can rate only after the valuation is done.' });
+  if (!DONE.includes(b.status) && !(b.status === 'cancelled_by_glo' && b.noShow)) return res.status(400).json({ message: 'You can rate only after the valuation is done.' });
   const rating = Math.round(Number(req.body.rating));
   if (!(rating >= 1 && rating <= 5)) return res.status(400).json({ message: 'Rating must be 1 to 5 stars.' });
   b.rating = rating; b.ratingComment = req.body.comment || ''; b.ratedAt = new Date(); await b.save();
@@ -634,9 +734,23 @@ app.get('/api/bookings/:id/track', auth(), wrap(async (req, res) => {
   const [bLng, bLat] = branch.location.coordinates;
   const distM = Math.round(km(pos.lat, pos.lng, bLat, bLng) * 1000);
   const remainingMins = b.status === 'accepted' && b.etaMins ? Math.max(0, Math.round(b.etaMins * (1 - pos.progress))) : null;
+  // Running late? Minutes past the promised ETA (plus the bank's grace period)
+  let overdueMins = null;
+  if (b.status === 'accepted' && b.etaMins && b.acceptedAt) {
+    const s = await getSettings();
+    const past = Math.floor((Date.now() - new Date(b.acceptedAt).getTime()) / 60000 - b.etaMins);
+    if (past > (s.lateGraceMins || 0)) {
+      overdueMins = past;
+      if (!b.lateNotifiedAt) {
+        b.lateNotifiedAt = new Date(); await b.save();
+        await notify([`glo:${b.gloId}`, `valuer:${b.valuerSysId}`, b.agencyId && `agency:${b.agencyId}`, 'ho'], 'late', 'Valuer running late',
+          `${v.name} is ${past} min past the promised arrival time for ${tag(b)}. The GLO can wait or cancel and book someone else.`, b.bookingId);
+      }
+    }
+  }
   res.json({ status: b.status, valuer: { name: v.name, sysId: v.sysId, ...pos }, start: { lat: b.startLat, lng: b.startLng },
     branch: { name: branch.branchName, lat: bLat, lng: bLng, radiusM: Number(branch.geofenceRadiusThreshold) || 50 },
-    distanceM: distM, insideGeofence: distM <= Math.max(Number(branch.geofenceRadiusThreshold) || 50, 100), remainingMins, trackingMode: b.trackingMode });
+    distanceM: distM, insideGeofence: distM <= Math.max(Number(branch.geofenceRadiusThreshold) || 50, 100), remainingMins, overdueMins, trackingMode: b.trackingMode });
 }));
 app.post('/api/valuers/me/location', auth('valuer'), wrap(async (req, res) => {
   const lat = Number(req.body.lat), lng = Number(req.body.lng);
@@ -671,7 +785,7 @@ app.post('/api/valuers/:id/face', auth('ho', 'agency'), wrap(async (req, res) =>
 // Valuer checks in at the branch: must be inside the geofence and the live selfie must match the registered face
 app.post('/api/bookings/:id/checkin', auth('valuer'), wrap(async (req, res) => {
   const b = await loadForValuer(req);
-  if (b.status !== 'accepted') return res.status(400).json({ message: 'Check-in is only possible while you are on the way to the branch.' });
+  if (b.status !== 'accepted') return res.status(400).json({ message: b.status.startsWith('cancelled') ? 'This booking was cancelled.' : 'Check-in is only possible while you are on the way to the branch.' });
   const [v, branch] = await Promise.all([Valuer.findOne({ sysId: b.valuerSysId }), Branch.findOne({ branchCode: b.branchCode })]);
   if (!v.faceDescriptor || v.faceDescriptor.length !== 128) return res.status(400).json({ message: 'Register your face first (button at the top of your screen).' });
   const pos = currentPosition(b, v, branch);
@@ -689,7 +803,9 @@ app.post('/api/bookings/:id/checkin', auth('valuer'), wrap(async (req, res) => {
       `Check-in for ${tag(b)}: the face did not match ${v.name}'s registered photo (match ${score}%). Attempt ${b.faceAttempts}.`, b.bookingId);
     return res.status(400).json({ message: `Face did not match your registered photo (match ${score}%). Please try again.` });
   }
-  b.status = 'arrived'; b.arrivedAt = new Date(); b.checkinPhoto = req.body.photo; b.checkinDistanceM = distM; await b.save();
+  b.status = 'arrived'; b.arrivedAt = new Date(); b.checkinPhoto = req.body.photo; b.checkinDistanceM = distM;
+  if (b.etaMins && b.acceptedAt) b.lateByMins = Math.max(0, Math.round((b.arrivedAt - new Date(b.acceptedAt)) / 60000 - b.etaMins));
+  await b.save();
   await notify([`glo:${b.gloId}`, b.agencyId && `agency:${b.agencyId}`, 'ho'], 'arrived', 'Valuer arrived and verified',
     `${v.name} checked in at ${branch.branchName} for ${tag(b)}. Face match ${score}%. Please confirm the check-in to start the valuation.`, b.bookingId);
   res.json({ ok: true, score });
@@ -715,13 +831,14 @@ app.post('/api/valuers/me/status', auth('valuer'), wrap(async (req, res) => {
   const status = req.body.status === 'offline' ? 'offline' : 'available';
   const v = await Valuer.findOne({ sysId: req.user.id });
   if (v.status === 'engaged') return res.status(400).json({ message: 'Finish your current valuation first.' });
-  v.status = status; await v.save();
+  v.status = status; if (status === 'available') v.pausedUntil = undefined; await v.save();
   res.json(strip(v));
 }));
 app.get('/api/valuers/me', auth('valuer'), wrap(async (req, res) => res.json(strip(await Valuer.findOne({ sysId: req.user.id })))));
 
 // ---------- Ratings summary ----------
-const DONE = ['valued', 'closed_disbursed', 'closed_not_interested', 'completed'];
+const DONE = ['valued', 'closed_disbursed', 'closed_not_interested', 'closed_rejected', 'completed'];
+const CLOSED = ['closed_disbursed', 'closed_not_interested', 'closed_rejected'];
 app.get('/api/ratings', auth(), wrap(async (req, res) => {
   const match = { rating: { $gte: 1 } };
   if (req.user.role === 'agency') match.agencyId = req.user.id;
@@ -730,7 +847,12 @@ app.get('/api/ratings', auth(), wrap(async (req, res) => {
   const done = await Booking.aggregate([{ $match: { status: { $in: DONE } } }, { $group: { _id: '$valuerSysId', n: { $sum: 1 } } }]);
   const map = Object.fromEntries(rows.map(r => [r._id, r]));
   const doneMap = Object.fromEntries(done.map(r => [r._id, r.n]));
-  res.json(valuers.filter(v => req.user.role === 'ho' || req.user.role === 'agency' || bookable(v)).map(v => ({ sysId: v.sysId, name: v.name, agencyId: v.agencyId, avgRating: map[v.sysId] ? map[v.sysId].avg : null, ratingCount: map[v.sysId] ? map[v.sysId].n : 0, completed: doneMap[v.sysId] || 0, rejectionsCount: v.rejectionsCount }))
+  const s = await getSettings();
+  const conduct = await Booking.find({ $or: [{ lateByMins: { $gt: s.lateGraceMins || 0 } }, { status: 'cancelled_by_valuer' }, { noShow: true }] }).select('valuerSysId lateByMins status noShow').lean();
+  const cm = {};
+  conduct.forEach(b => { const x = cm[b.valuerSysId] = cm[b.valuerSysId] || { late: 0, cancelled: 0, noShows: 0 };
+    if (b.lateByMins > (s.lateGraceMins || 0)) x.late++; if (b.status === 'cancelled_by_valuer') x.cancelled++; if (b.noShow) x.noShows++; });
+  res.json(valuers.filter(v => req.user.role === 'ho' || req.user.role === 'agency' || bookable(v)).map(v => ({ sysId: v.sysId, name: v.name, agencyId: v.agencyId, avgRating: map[v.sysId] ? map[v.sysId].avg : null, ratingCount: map[v.sysId] ? map[v.sysId].n : 0, completed: doneMap[v.sysId] || 0, rejectionsCount: v.rejectionsCount, lateCount: (cm[v.sysId] || {}).late || 0, cancelledCount: (cm[v.sysId] || {}).cancelled || 0, noShowCount: (cm[v.sysId] || {}).noShows || 0 }))
     .sort((a, b) => (b.avgRating || 0) - (a.avgRating || 0) || b.ratingCount - a.ratingCount));
 }));
 
@@ -738,9 +860,14 @@ app.get('/api/ratings', auth(), wrap(async (req, res) => {
 app.get('/api/risk', auth('ho'), wrap(async (req, res) => {
   const s = await getSettings();
   const from = req.query.from ? new Date(req.query.from) : null, to = req.query.to ? new Date(req.query.to) : null;
-  const q = { status: { $ne: 'rejected' } };
+  const q = { status: { $nin: ['rejected', 'cancelled_by_valuer', 'cancelled_by_glo'] } };
   if (from || to) q.requestedAt = Object.assign({}, from ? { $gte: from } : {}, to ? { $lt: to } : {});
   const rows = await Booking.find(q).select('bookingId refId lan branchCode gloId valuerSysId pickedRank nearestValuerSysId nearestDistanceKm distanceKm requestedAt').lean();
+  const range = from || to ? { requestedAt: q.requestedAt } : {};
+  const fields = 'bookingId refId lan branchCode gloId valuerSysId agencyId etaMins lateByMins acceptedAt arrivedAt cancelledAt cancelledBy cancelReason noShow status requestedAt';
+  const late = await Booking.find({ ...range, lateByMins: { $gt: s.lateGraceMins || 0 } }).select(fields).sort({ requestedAt: -1 }).lean();
+  const cancellations = await Booking.find({ ...range, status: { $in: ['cancelled_by_valuer', 'cancelled_by_glo'] } }).select(fields).sort({ requestedAt: -1 }).lean();
+  const arrivedCount = await Booking.countDocuments({ ...range, arrivedAt: { $ne: null }, etaMins: { $gt: 0 } });
   const byBranch = {};
   rows.forEach(b => { const x = byBranch[b.branchCode] = byBranch[b.branchCode] || { total: 0, valuers: {} }; x.total++; x.valuers[b.valuerSysId] = (x.valuers[b.valuerSysId] || 0) + 1; });
   const concentration = Object.entries(byBranch).map(([branchCode, x]) => ({
@@ -749,7 +876,7 @@ app.get('/api/risk', auth('ho'), wrap(async (req, res) => {
   })).sort((a, b) => b.total - a.total);
   const skipped = rows.filter(b => b.pickedRank > 1).sort((a, b) => new Date(b.requestedAt) - new Date(a.requestedAt));
   const ranked = rows.filter(b => b.pickedRank >= 1);
-  res.json({ maxValuerSharePct: s.maxValuerSharePct, concentration, skipped, nearestPickedPct: ranked.length ? Math.round(ranked.filter(b => b.pickedRank === 1).length * 100 / ranked.length) : null, rankedCount: ranked.length });
+  res.json({ maxValuerSharePct: s.maxValuerSharePct, lateGraceMins: s.lateGraceMins, late, cancellations, arrivedCount, onTimePct: arrivedCount ? Math.round((arrivedCount - late.length) * 100 / arrivedCount) : null, concentration, skipped, nearestPickedPct: ranked.length ? Math.round(ranked.filter(b => b.pickedRank === 1).length * 100 / ranked.length) : null, rankedCount: ranked.length });
 }));
 
 // ---------- Billing ----------
@@ -761,14 +888,14 @@ function istMonthRange(month) {
 }
 app.get('/api/billing', auth('ho', 'agency'), wrap(async (req, res) => {
   const [from, to] = istMonthRange(req.query.month);
-  const q = { status: { $in: ['closed_disbursed', 'closed_not_interested'] }, closedAt: { $gte: from, $lt: to } };
+  const q = { status: { $in: CLOSED }, closedAt: { $gte: from, $lt: to } };
   if (req.user.role === 'agency') q.agencyId = req.user.id;
   const rows = await Booking.find(q).select('-checkinPhoto').sort({ closedAt: 1 }).lean();
   const summary = {};
   rows.forEach(b => {
     const k = b.agencyId || 'INDEPENDENT';
-    const x = summary[k] = summary[k] || { agencyId: b.agencyId || null, cases: 0, disbursed: 0, notInterested: 0, loanTotal: 0, feeTotal: 0 };
-    x.cases++; if (b.status === 'closed_disbursed') { x.disbursed++; x.loanTotal += b.loanAmount || 0; } else x.notInterested++;
+    const x = summary[k] = summary[k] || { agencyId: b.agencyId || null, cases: 0, disbursed: 0, notInterested: 0, rejected: 0, loanTotal: 0, feeTotal: 0 };
+    x.cases++; if (b.status === 'closed_disbursed') { x.disbursed++; x.loanTotal += b.loanAmount || 0; } else if (b.status === 'closed_rejected') x.rejected++; else x.notInterested++;
     x.feeTotal += b.fee || 0;
   });
   res.json({ from, to, rows, summary: Object.values(summary) });
@@ -815,7 +942,8 @@ async function seedDemo() {
   await GloUser.insertMany(glos);
   await Agency.insertMany(AGENCIES.map(([id, name, officer, payout], i) => ({
     agencyId: id, agencyName: name, officerName: officer, contactMobile: `+91 99000 2000${i + 1}`, gstin: `29ABCDE${1000 + i}F1Z${i + 1}`, pan: `ABCDE${1000 + i}F`,
-    address: `${['MG Road', 'Jayanagar 4th Block', 'Rajajinagar'][i]}, ${CITY}`, cities: [CITY], payout, passwordHash: pw()
+    address: `${['MG Road', 'Jayanagar 4th Block', 'Rajajinagar'][i]}, ${CITY}`, cities: [CITY], payout, passwordHash: pw(),
+    contractExpiry: new Date(Date.now() + [300, 42, 170][i] * 86400000) // AG02 falls inside the 60-day alert window
   })));
   // 15 agency valuers + 5 independent, spread around the branches (0.5 to 6 km away)
   const valuers = VALUER_NAMES.map((name, i) => {
@@ -828,8 +956,129 @@ async function seedDemo() {
     };
   });
   await Valuer.insertMany(valuers);
-  return { branches: 5, glos: glos.length, agencies: AGENCIES.length, valuers: valuers.length, password: DEFAULT_PASSWORD };
+  const sample = await addSampleCases(100);
+  return { branches: 5, glos: glos.length, agencies: AGENCIES.length, valuers: valuers.length, sampleCases: sample.created, password: DEFAULT_PASSWORD };
 }
+
+// ---------- Sample cases for demos: about a month of realistic history ----------
+const CUSTOMER_NAMES = ['Lakshmi N', 'Mohammed Irfan', 'Savitha K', 'Raghavendra B', 'Fathima S', 'Chandrashekar M', 'Usha Rani', 'Joseph D', 'Pooja H', 'Nagaraj T', 'Shabana Begum', 'Kiran Kumar'];
+const STONE_TYPES = ['Diamond', 'Ruby', 'Emerald', 'Pearl', 'Sapphire'];
+const REJECT_REASONS = ['Purity below the bank\'s norm', 'KYC documents incomplete', 'Ornament type not accepted'];
+const NI_REASONS = ['Offered amount too low', 'Customer comparing other lenders', 'Customer wanted a higher loan'];
+function rng(seed) { let x = seed >>> 0; return () => { x = (x * 1664525 + 1013904223) >>> 0; return x / 4294967296; }; }
+async function addSampleCases(count = 100, days = 30) {
+  const R = rng(20261130 + (await Booking.countDocuments()));
+  const pick = arr => arr[Math.floor(R() * arr.length)], between = (a, b) => a + R() * (b - a);
+  const [branches, glos, valuers, agencies, s] = await Promise.all([Branch.find({}), GloUser.find({}), Valuer.find({}), Agency.find({}), getSettings()]);
+  const pool = valuers.filter(v => bookable(v));
+  if (!branches.length || !pool.length) throw new HttpError(400, 'Add branches and valuers before generating sample cases.');
+  const payoutOf = Object.fromEntries(agencies.map(a => [a.agencyId, a.payout]));
+  // working-hour request times over the last `days` days (IST, Mon-Sat), oldest first
+  const now = Date.now(), times = [];
+  while (times.length < count) {
+    const dayStart = Math.floor((now + IST_MS) / 86400000) * 86400000 - IST_MS - Math.floor(R() * days) * 86400000;
+    if (new Date(dayStart + IST_MS).getUTCDay() === 0) continue; // Sunday
+    const t = dayStart + (9.75 + R() * 6) * 3600000;
+    if (t < now - 3 * 3600000) times.push(t);
+  }
+  times.sort((a, b) => a - b);
+  const usedIds = new Set((await Booking.find({}).select('bookingId').lean()).map(b => b.bookingId));
+  const refCounters = {}, docs = [], declineCount = {};
+  const blockedPick = pool.find(v => !v.agencyId) || pool[pool.length - 1]; // one valuer racks up declines at one branch, to show a block
+  for (let i = 0; i < times.length; i++) {
+    const t = new Date(times[i]);
+    // Whitefield gets one dominant valuer, so the concentration flag shows
+    const branch = i % 9 === 0 ? branches.find(b => /Whitefield/.test(b.branchName)) || pick(branches) : branches[i % branches.length];
+    const [bLng, bLat] = branch.location.coordinates;
+    const glo = pick(glos.filter(g => g.allocatedBranchCode === branch.branchCode).concat(glos.length ? [] : [])) || glos[0];
+    const all = pool.filter(v => servesBranch(v, branch)).map(v => ({ v, d: km(bLat, bLng, v.lat, v.lng) })).sort((a, b) => a.d - b.d);
+    if (!all.length || !glo) continue;
+    // who was free at that moment: each valuer is busy or offline about 65% of the time
+    const whitefield = /Whitefield/.test(branch.branchName);
+    let near = all.filter((x, k) => (whitefield && k === 0) || R() > 0.65);
+    if (!near.length) near = [all[0]];
+    let rank = R() < 0.78 ? 1 : 2 + Math.floor(R() * Math.min(3, near.length - 1));
+    if (whitefield && R() < 0.6) rank = 1; // one valuer gets most of Whitefield's work, so the concentration flag shows
+    rank = Math.min(rank, near.length);
+    const { v, d } = near[rank - 1];
+    const prefix = refPrefix(t);
+    if (refCounters[prefix] == null) { const last = await Booking.findOne({ refId: new RegExp('^' + prefix + '-') }).sort({ refId: -1 }).select('refId').lean(); refCounters[prefix] = last ? parseInt(last.refId.split('-')[2], 10) : 0; }
+    let bookingId; do { bookingId = 'BK-' + Math.floor(100000 + R() * 900000); } while (usedIds.has(bookingId)); usedIds.add(bookingId);
+    const b = { bookingId, refId: `${prefix}-${String(++refCounters[prefix]).padStart(4, '0')}`, branchCode: branch.branchCode, gloId: glo.employeeId,
+      valuerSysId: v.sysId, agencyId: v.agencyId, distanceKm: Math.round(d * 100) / 100, pickedRank: rank, nearestValuerSysId: near[0].v.sysId,
+      nearestDistanceKm: Math.round(near[0].d * 100) / 100, requestedAt: t, timestamp: t, trackingMode: 'gps', sample: true,
+      customerName: R() < 0.5 ? pick(CUSTOMER_NAMES) : undefined };
+    const at = mins => new Date(t.getTime() + mins * 60000);
+    const respond = between(0.3, 2.5);
+    const roll = R();
+    if (roll < 0.06) { // valuer declined
+      Object.assign(b, { status: 'rejected', respondedAt: at(respond) });
+      declineCount[v.sysId] = (declineCount[v.sysId] || 0) + 1;
+    } else {
+      const eta = Math.max(5, Math.round(d * 4 + between(2, 6)));
+      Object.assign(b, { status: 'accepted', respondedAt: at(respond), acceptedAt: at(respond), etaMins: eta });
+      const late = R() < 0.12 ? Math.round(between(s.lateGraceMins + 3, s.lateGraceMins + 35)) : -Math.round(between(0, 3));
+      if (roll < 0.10) { // valuer cancelled after accepting
+        Object.assign(b, { status: 'cancelled_by_valuer', cancelledAt: at(respond + between(3, 10)), cancelledBy: `valuer:${v.sysId}`, cancelReason: pick(['Stuck at another branch', 'Vehicle breakdown', 'Family emergency']) });
+        declineCount[v.sysId] = (declineCount[v.sysId] || 0) + 1;
+      } else if (roll < 0.14) { // valuer did not turn up; GLO cancelled
+        Object.assign(b, { status: 'cancelled_by_glo', cancelledAt: at(respond + eta + s.lateGraceMins + between(10, 25)), cancelledBy: `glo:${glo.employeeId}`, cancelReason: 'Valuer not arriving', noShow: true, lateNotifiedAt: at(respond + eta + s.lateGraceMins + 1) });
+      } else {
+        const arrive = respond + eta + late;
+        const items = 1 + Math.floor(R() * 5), gross = Math.round(between(6, 25) * items * 1000) / 1000;
+        const stone = R() < 0.4 ? Math.round(gross * between(0.01, 0.08) * 1000) / 1000 : 0;
+        const karat = pick([22, 22, 22, 22, 20, 18, 24]), net = Math.round((gross - stone) * 1000) / 1000;
+        const value = Math.round(net * 9000 * karat / 22 / 100) * 100;
+        const started = arrive + between(1, 4), valued = started + between(8, 25);
+        Object.assign(b, { status: 'valued', arrivedAt: at(arrive), lateByMins: Math.max(0, late), checkinDistanceM: Math.round(between(5, 45)), faceDistance: Math.round(between(0.18, 0.4) * 1000) / 1000, faceAttempts: 1,
+          startedAt: at(started), valuedAt: at(valued), itemCount: items, grossWeightG: gross, stoneWeightG: stone, netWeightG: net, karat, valuationAmount: value,
+          preciousStones: stone && R() < 0.4 ? [{ type: pick(STONE_TYPES), weightCt: Math.round(between(0.1, 1.5) * 100) / 100 }] : [],
+          lateNotifiedAt: late > s.lateGraceMins ? at(respond + eta + s.lateGraceMins + 1) : undefined });
+        const recent = times[i] > now - 26 * 3600000 && R() < 0.5; // a few recent ones still waiting for closure
+        if (!recent) {
+          const o = R(), outcome = o < 0.74 ? 'disbursed' : o < 0.9 ? 'not_interested' : 'rejected';
+          const loan = outcome === 'disbursed' ? Math.round(value * between(0.6, 0.75) / 1000) * 1000 : null;
+          Object.assign(b, { status: 'closed_' + outcome, lan: 'GL26' + String(10000000 + Math.floor(R() * 89999999)), loanAmount: loan,
+            fee: computeFee(v.agencyId ? payoutOf[v.agencyId] : s.independentPayout, outcome, loan),
+            closedAt: at(valued + (outcome === 'disbursed' ? between(12, 55) : between(3, 15))),
+            closeReason: outcome === 'rejected' ? pick(REJECT_REASONS) : outcome === 'not_interested' ? pick(NI_REASONS) : undefined });
+          if (R() < 0.8) { const r = late > s.lateGraceMins ? pick([2, 3, 3]) : pick([4, 4, 5, 5, 5, 3]); Object.assign(b, { rating: r, ratedAt: b.closedAt, ratingComment: r <= 3 ? 'Arrived much later than promised' : '' }); }
+        }
+      }
+    }
+    docs.push(b);
+  }
+  // three declines by one valuer at Indiranagar: crosses the block limit, so a blocked pair shows up
+  const indira = branches.find(b => /Indiranagar/.test(b.branchName)) || branches[0];
+  const gl = glos.find(g => g.allocatedBranchCode === indira.branchCode) || glos[0];
+  for (let k = 0; k < (s.blockAfterDeclines || 3); k++) {
+    const t = new Date(times[Math.floor(times.length * (0.3 + k * 0.2))]);
+    const prefix = refPrefix(t);
+    if (refCounters[prefix] == null) refCounters[prefix] = 0;
+    let bookingId; do { bookingId = 'BK-' + Math.floor(100000 + R() * 900000); } while (usedIds.has(bookingId)); usedIds.add(bookingId);
+    docs.push({ bookingId, refId: `${prefix}-${String(++refCounters[prefix]).padStart(4, '0')}`, branchCode: indira.branchCode, gloId: gl.employeeId, valuerSysId: blockedPick.sysId, agencyId: blockedPick.agencyId,
+      distanceKm: Math.round(km(indira.location.coordinates[1], indira.location.coordinates[0], blockedPick.lat, blockedPick.lng) * 100) / 100, status: 'rejected', requestedAt: t, timestamp: t, respondedAt: new Date(t.getTime() + 60000), sample: true });
+    declineCount[blockedPick.sysId] = (declineCount[blockedPick.sysId] || 0) + 1;
+  }
+  // refIds must follow request order within a day: renumber per day after the extra declines were slotted in
+  const byDay = {};
+  docs.sort((a, b) => a.requestedAt - b.requestedAt).forEach(b => (byDay[refPrefix(b.requestedAt)] = byDay[refPrefix(b.requestedAt)] || []).push(b));
+  for (const [prefix, list] of Object.entries(byDay)) {
+    const last = await Booking.findOne({ refId: new RegExp('^' + prefix + '-'), sample: { $ne: true } }).sort({ refId: -1 }).select('refId').lean();
+    let n = last ? parseInt(last.refId.split('-')[2], 10) : 0;
+    const existingSample = await Booking.countDocuments({ refId: new RegExp('^' + prefix + '-'), sample: true });
+    n += existingSample;
+    list.forEach(b => { b.refId = `${prefix}-${String(++n).padStart(4, '0')}`; });
+  }
+  await Booking.insertMany(docs);
+  for (const [sysId, n] of Object.entries(declineCount)) await Valuer.updateOne({ sysId }, { $inc: { rejectionsCount: n } });
+  await Valuer.updateOne({ sysId: blockedPick.sysId }, { $addToSet: { blacklistedBranchCodes: indira.branchCode } });
+  return { created: docs.length };
+}
+app.post('/api/admin/sample-cases', auth('ho'), wrap(async (req, res) => {
+  const n = Math.min(300, Math.max(10, Math.round(num(req.body.count) || 100)));
+  res.json(await addSampleCases(n));
+}));
 
 app.post('/api/admin/reset-demo', auth('ho'), wrap(async (req, res) => res.json(await seedDemo())));
 
@@ -845,6 +1094,7 @@ async function upgradeData() {
   for (const b of legacy) { b.status = 'valued'; b.valuedAt = b.valuedAt || b.completedAt; await b.save(); }
   if (legacy.length) console.log(`Moved ${legacy.length} completed bookings to "valued" (awaiting closure).`);
   for (const [id, , , payout] of AGENCIES) await Agency.updateOne({ agencyId: id, 'payout.disbursedPerCase': { $exists: false }, 'payout.percent': { $exists: false } }, { payout });
+  for (const [id, days] of [['AG01', 300], ['AG02', 42], ['AG03', 170]]) await Agency.updateOne({ agencyId: id, contractExpiry: { $exists: false } }, { contractExpiry: new Date(Date.now() + days * 86400000) });
   const missing = await Booking.find({ $or: [{ refId: { $exists: false } }, { refId: null }] }).sort({ requestedAt: 1 });
   for (const b of missing) { b.refId = await nextRefId(b.requestedAt || b.timestamp || new Date()); await b.save(); }
 }
