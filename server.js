@@ -282,7 +282,8 @@ const num = v => { const n = Number(String(v ?? '').replace(/[^0-9.]/g, '')); re
 const list = v => (Array.isArray(v) ? v : String(v || '').split(/[,;|]/)).map(s => String(s).trim()).filter(Boolean);
 function dateField(v, label) {
   if (v == null || v === '') return undefined;
-  const d = new Date(/^\d{4}-\d{2}-\d{2}$/.test(String(v)) ? v + 'T00:00:00+05:30' : v);
+  const str = String(v).trim(), dmy = /^(\d{1,2})[-/.](\d{1,2})[-/.](\d{4})$/.exec(str);
+  const d = new Date(dmy ? `${dmy[3]}-${dmy[2].padStart(2, '0')}-${dmy[1].padStart(2, '0')}T00:00:00+05:30` : /^\d{4}-\d{2}-\d{2}$/.test(str) ? str + 'T00:00:00+05:30' : str);
   if (isNaN(d)) throw new HttpError(400, `${label} is not a valid date.`);
   return d;
 }
@@ -430,25 +431,63 @@ app.get('/api/docs/:kind/:id/:field', auth('ho', 'agency'), wrap(async (req, res
 }));
 
 // ---------- Onboarding: branches, GLOs and agencies (HO only) ----------
-app.post('/api/branches', auth('ho'), wrap(async (req, res) => {
-  const b = req.body;
-  res.status(201).json(await Branch.create({ ...b, bankName: b.bankName || DEMO_BANK }));
-}));
-app.post('/api/glos', auth('ho'), wrap(async (req, res) => {
-  const g = await GloUser.create({ ...req.body, passwordHash: hashPassword(req.body.password || DEFAULT_PASSWORD) });
-  res.status(201).json(strip(g));
-}));
-app.post('/api/agencies', auth('ho'), wrap(async (req, res) => {
-  const s = await getSettings();
-  const b = req.body;
-  const agencyId = String(b.agencyId || '').trim() || await nextId(Agency, 'agencyId', s.agencyIdPrefix, 2);
-  const a = await Agency.create({
-    agencyId, agencyName: b.agencyName, officerName: b.officerName, contactMobile: b.contactMobile, email: b.email,
-    gstin: String(b.gstin || '').toUpperCase(), pan: String(b.pan || '').toUpperCase(), address: b.address, cities: list(b.cities),
-    payout: cleanPayout(b.payout), agreementDoc: fileField(b.agreementDoc, 'Agreement'), agreementName: b.agreementName, contractExpiry: dateField(b.contractExpiry, 'Contract expiry date'),
+const str = v => String(v ?? '').trim();
+async function createBranch(b) {
+  const code = str(b.branchCode).toUpperCase(), name = str(b.branchName);
+  if (!code || !name) throw new HttpError(400, 'Branch code and branch name are required.');
+  let location = b.location;
+  if (!location || !Array.isArray(location.coordinates)) {
+    const lat = num(b.lat), lng = num(b.lng);
+    if (!(lat > -90 && lat < 90 && lng > -180 && lng < 180) || (!lat && !lng)) throw new HttpError(400, `Location missing for ${name}. Give latitude and longitude, or an address that can be found on the map.`);
+    location = { type: 'Point', coordinates: [lng, lat] };
+  }
+  if (await Branch.findOne({ branchCode: code })) throw new HttpError(409, `Branch code ${code} already exists.`);
+  return Branch.create({ branchCode: code, branchName: name, bankName: str(b.bankName) || DEMO_BANK, locality: str(b.locality), city: str(b.city), address: str(b.address), location,
+    geofenceRadiusThreshold: str(b.geofenceRadiusThreshold) || '50', operatingHoursWindow: str(b.operatingHoursWindow) });
+}
+async function createGlo(b) {
+  const id = str(b.employeeId).toUpperCase(), name = str(b.fullName), branchCode = str(b.allocatedBranchCode || b.branchCode).toUpperCase();
+  if (!id || !name) throw new HttpError(400, 'Employee ID and full name are required.');
+  if (!branchCode || !(await Branch.findOne({ branchCode }))) throw new HttpError(400, `Branch ${branchCode || '(blank)'} not found. Add the branch first.`);
+  if (await GloUser.findOne({ employeeId: id })) throw new HttpError(409, `Employee ID ${id} already exists.`);
+  return GloUser.create({ employeeId: id, fullName: name, contactMobile: str(b.contactMobile), email: str(b.email), roleDesignation: str(b.roleDesignation) || 'Primary GLO',
+    allocatedBranchCode: branchCode, passwordHash: hashPassword(b.password || DEFAULT_PASSWORD) });
+}
+// Payout grid from flat spreadsheet columns: payoutMode, disbursedPerCase, percent, notInterestedPerCase, rejectedPerCase, slabs "100000:250|500000:450"
+function payoutFromRow(b) {
+  if (b.payout) return b.payout;
+  const m = str(b.payoutMode).toLowerCase();
+  const mode = /slab/.test(m) ? 'slab' : /%|percent/.test(m) ? 'percent' : 'per_case';
+  const slabs = str(b.slabs).split(/[|;]/).map(x => x.split(/[:=]/).map(y => y.trim())).filter(x => x[0]).map(([upTo, amount]) => ({ upTo, amount }));
+  return { mode, disbursedPerCase: b.disbursedPerCase, percent: b.percent, notInterestedPerCase: b.notInterestedPerCase, rejectedPerCase: b.rejectedPerCase, slabs };
+}
+async function createAgency(b, s) {
+  if (!str(b.agencyName)) throw new HttpError(400, 'Agency name is required.');
+  const agencyId = str(b.agencyId).toUpperCase() || await nextId(Agency, 'agencyId', s.agencyIdPrefix, 2);
+  if (await Agency.findOne({ agencyId })) throw new HttpError(409, `Agency ID ${agencyId} already exists.`);
+  return Agency.create({
+    agencyId, agencyName: str(b.agencyName), officerName: str(b.officerName), contactMobile: str(b.contactMobile), email: str(b.email),
+    gstin: str(b.gstin).toUpperCase(), pan: str(b.pan).toUpperCase(), address: str(b.address), cities: list(b.cities),
+    payout: cleanPayout(payoutFromRow(b)), agreementDoc: fileField(b.agreementDoc, 'Agreement'), agreementName: b.agreementName, contractExpiry: dateField(b.contractExpiry, 'Contract expiry date'),
     passwordHash: hashPassword(b.password || DEFAULT_PASSWORD)
   });
-  res.status(201).json(strip(a));
+}
+app.post('/api/branches', auth('ho'), wrap(async (req, res) => res.status(201).json(await createBranch(req.body))));
+app.post('/api/glos', auth('ho'), wrap(async (req, res) => res.status(201).json(strip(await createGlo(req.body)))));
+app.post('/api/agencies', auth('ho'), wrap(async (req, res) => res.status(201).json(strip(await createAgency(req.body, await getSettings())))));
+// Bulk upload of branches, GLOs or agencies (rows already parsed from Excel/CSV in the browser)
+app.post('/api/bulk/:kind', auth('ho'), wrap(async (req, res) => {
+  const make = { branches: createBranch, glos: createGlo, agencies: createAgency }[req.params.kind];
+  if (!make) throw new HttpError(404, 'Unknown upload type.');
+  const s = await getSettings();
+  const rows = Array.isArray(req.body.rows) ? req.body.rows.slice(0, 500) : [];
+  if (!rows.length) throw new HttpError(400, 'The file has no rows.');
+  const created = [], errors = [];
+  for (let i = 0; i < rows.length; i++) {
+    try { const d = await make(rows[i], s); created.push(d.branchCode || d.employeeId || d.agencyId); }
+    catch (e) { errors.push({ row: rows[i]._row || i + 2, name: str(rows[i].branchName || rows[i].fullName || rows[i].agencyName || rows[i].branchCode || rows[i].employeeId), message: e.code === 11000 ? 'This ID already exists.' : e.message }); }
+  }
+  res.json({ created, errors });
 }));
 app.put('/api/agencies/:id/payout', auth('ho'), wrap(async (req, res) => {
   const a = await Agency.findOne({ agencyId: req.params.id });
