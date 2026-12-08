@@ -1,4 +1,4 @@
-// BookMyValuer API + web app server (v9: several lenders - banks, NBFCs, co-operative banks - and regional offices)
+// BookMyValuer API + web app server (v10: several lenders - banks, NBFCs, co-operative banks - regional offices, valuers shared between lenders)
 // Roles: ho (head office), region (zone / state / district / city office, read-only), glo (gold loan officer), valuer, agency
 // Every record belongs to one institution (instId). Each institution sees only its own branches, agencies, valuers and bookings.
 const express = require('express');
@@ -53,7 +53,8 @@ const payoutSchema = new mongoose.Schema({
 const institutionSchema = new mongoose.Schema({
   instId: { type: String, unique: true, required: true },
   name: { type: String, required: true },
-  category: { type: String, default: 'bank' } // bank | nbfc | coop
+  category: { type: String, default: 'bank' }, // bank | nbfc | coop
+  sharedDemoDone: Boolean // demo valuers VAL016 / VAL017 linked to the NBFC / co-op bank once
 }, { collection: 'Institution' });
 const Institution = mongoose.model('Institution', institutionSchema);
 
@@ -123,7 +124,8 @@ const Agency = mongoose.model('Agency', agencySchema);
 const valuerSchema = new mongoose.Schema({
   sysId: { type: String, unique: true, required: true },
   name: { type: String, required: true },
-  instId: String,
+  instId: String, // home lender: the one that added (and approves / disengages) this valuer
+  instIds: { type: [String], default: [] }, // every lender this valuer works for, home lender included
   contactMobile: String,
   email: String,
   baseAddress: String,
@@ -401,20 +403,27 @@ function computeFee(p, outcome, loanAmount) {
   return p.disbursedPerCase || 0;
 }
 // Can this valuer serve this branch? Branch mapping wins over city mapping; no mapping = any branch.
-function servesBranch(v, branch) {
-  if (v.branchCodes && v.branchCodes.length) return v.branchCodes.includes(branch.branchCode);
+// instCodes: the branch codes of the branch's own lender, so another lender's branch mapping does not limit this one
+function servesBranch(v, branch, instCodes) {
+  const codes = (v.branchCodes || []).filter(c => !instCodes || instCodes.has(c));
+  if (codes.length) return codes.includes(branch.branchCode);
   if (v.cities && v.cities.length) return v.cities.map(c => c.toLowerCase()).includes(String(branch.city || '').toLowerCase());
   return true;
 }
 const bookable = v => v.approval !== 'pending' && v.approval !== 'rejected' && v.active !== false;
 const isPaused = v => v.pausedUntil && new Date(v.pausedUntil) > new Date();
+const lendersOf = v => (v.instIds && v.instIds.length ? v.instIds : [v.instId || DEFAULT_INST]);
+const servesInst = (v, instId) => lendersOf(v).includes(instId || DEFAULT_INST);
+const valuerInInst = u => ({ instIds: instOf(u) });
+async function instBranchCodes(instId) { return new Set((await Branch.find({ instId: instId || DEFAULT_INST }).select('branchCode').lean()).map(b => b.branchCode)); }
 // Same person? Compare KYC ID number and mobile number, ignoring spaces and the +91 prefix
 const kycKey = v => String(v || '').toUpperCase().replace(/[^A-Z0-9]/g, '');
 const mobileKey = v => { const d = String(v || '').replace(/\D/g, ''); return d.length >= 10 ? d.slice(-10) : ''; };
-async function findSamePerson(b, exceptSysId, instId) {
+// Across all lenders: one person has one valuer record, which several lenders can share
+async function findSamePerson(b, exceptSysId) {
   const k = kycKey(b.kycIdNumber), m = mobileKey(b.contactMobile);
   if (!k && !m) return [];
-  return (await Valuer.find({ instId: instId || b.instId || DEFAULT_INST })).filter(v => v.sysId !== exceptSysId && ((k && kycKey(v.kycIdNumber) === k) || (m && mobileKey(v.contactMobile) === m)));
+  return (await Valuer.find({})).filter(v => v.sysId !== exceptSysId && ((k && kycKey(v.kycIdNumber) === k) || (m && mobileKey(v.contactMobile) === m)));
 }
 async function agencyLabel(id) { if (!id) return 'as an independent valuer'; const a = await Agency.findOne({ agencyId: id }); return `with ${a ? a.agencyName : id}`; }
 const FACE_MATCH_THRESHOLD = 0.5; // lower = stricter; same person is typically 0.2-0.45
@@ -438,7 +447,8 @@ function currentPosition(b, v, branch) {
 // Available valuers for a branch, nearest first, as the GLO sees them
 async function candidatesFor(branch) {
   const [bLng, bLat] = branch.location.coordinates;
-  const all = (await Valuer.find({ instId: branch.instId || DEFAULT_INST })).filter(v => bookable(v) && servesBranch(v, branch));
+  const codes = await instBranchCodes(branch.instId);
+  const all = (await Valuer.find({ instIds: branch.instId || DEFAULT_INST })).filter(v => bookable(v) && servesBranch(v, branch, codes));
   const valuers = all.filter(v => !isPaused(v));
   return {
     hidden: all.length - valuers.length,
@@ -486,8 +496,30 @@ app.put('/api/institution', auth('ho'), wrap(async (req, res) => {
   await i.save();
   res.json({ instId: i.instId, name: i.name, category: i.category, categoryLabel: CATEGORIES[i.category] });
 }));
-// Regional users of this institution (HO can see who has regional access)
+// ---------- Regional logins (zone / state / district / city offices), created by HO ----------
+const LEVEL_PREFIX = { zone: 'ZN', state: 'ST', district: 'DT', city: 'CT' };
+async function createRegion(b, s, user) {
+  const lv = str(b.level).toLowerCase().replace(/\s*(office|level)$/, '');
+  const level = LEVELS.find(l => l === lv || LEVEL_LABEL[l].toLowerCase() === lv);
+  if (!level) throw new HttpError(400, 'Level must be zone, state, district or city.');
+  let area = str(b.area);
+  if (!area) throw new HttpError(400, `Enter the ${level} this login covers.`);
+  if (level === 'zone') area = geoFields({ zone: area }).zone;
+  if (level === 'state') area = geoFields({ state: area }).state;
+  const userId = str(b.userId).toUpperCase() || await nextId(RegionUser, 'userId', LEVEL_PREFIX[level], 3);
+  if (!/^[A-Z0-9_-]{3,20}$/.test(userId)) throw new HttpError(400, 'Login ID can have letters, numbers, - and _ only (3 to 20).');
+  if (await RegionUser.findOne({ userId })) throw new HttpError(409, `Login ID ${userId} already exists.`);
+  const fullName = str(b.fullName) || `${area} ${LEVEL_LABEL[level]} Office`;
+  return RegionUser.create({ userId, fullName: fullName.slice(0, 120), instId: instOf(user), level, area, passwordHash: hashPassword(b.password || DEFAULT_PASSWORD) });
+}
 app.get('/api/regions', auth('ho'), wrap(async (req, res) => res.json((await RegionUser.find(inInst(req.user)).sort({ userId: 1 })).map(strip))));
+app.post('/api/regions', auth('ho'), wrap(async (req, res) => res.status(201).json(strip(await createRegion(req.body, null, req.user)))));
+app.delete('/api/regions/:id', auth('ho'), wrap(async (req, res) => {
+  const r = await RegionUser.findOne({ userId: req.params.id, ...inInst(req.user) });
+  if (!r) throw new HttpError(404, 'Regional login not found.');
+  await RegionUser.deleteMany({ userId: r.userId, ...inInst(req.user) });
+  res.json({ ok: true, userId: r.userId });
+}));
 app.get('/api/geo', auth(), (req, res) => res.json({ zones: ZONES, zoneOfState: ZONE_OF_STATE, levels: LEVEL_LABEL }));
 
 // ---------- Settings ----------
@@ -511,7 +543,9 @@ app.put('/api/settings', auth('ho'), wrap(async (req, res) => {
 
 // ---------- Directory ----------
 app.get('/api/branches', auth(), wrap(async (req, res) => {
-  const u = req.user, q = u.role === 'region' ? branchFilter(u) : inInst(u); // a GLO still needs the branch list for names
+  const u = req.user;
+  let q = u.role === 'region' ? branchFilter(u) : inInst(u); // a GLO still needs the branch list for names
+  if (u.role === 'valuer') { const me = await Valuer.findOne({ sysId: u.id }); q = { instId: { $in: me ? lendersOf(me) : [instOf(u)] } }; } // a shared valuer sees every lender's branch names
   res.json(await Branch.find(q).sort({ branchCode: 1 }));
 }));
 app.get('/api/glos', auth(), wrap(async (req, res) => {
@@ -525,10 +559,13 @@ app.get('/api/agencies', auth(), wrap(async (req, res) => {
 }));
 app.get('/api/valuers', auth(), wrap(async (req, res) => {
   const u = req.user;
-  const filter = u.role === 'agency' ? { agencyId: u.id } : inInst(u);
+  const filter = u.role === 'agency' ? { agencyId: u.id } : valuerInInst(u);
   let docs = await Valuer.find(filter).sort({ sysId: 1 });
   if (u.role === 'glo' || u.role === 'valuer') docs = docs.filter(bookable);
-  res.json(docs.map(strip));
+  const names = Object.fromEntries((await Institution.find({})).map(i => [i.instId, i.name]));
+  const inst = instOf(u);
+  res.json(docs.map(d => { const o = strip(d); o.instIds = lendersOf(d); o.homeLender = (d.instId || DEFAULT_INST) === inst; o.lenders = o.instIds.map(id => ({ instId: id, name: names[id] || id, home: id === (d.instId || DEFAULT_INST) }));
+    if (!o.homeLender && u.role !== 'agency') { delete o.kycIdNumber; o.branchCodes = (o.branchCodes || []); } return o; }));
 }));
 // View an uploaded document (HO, or the agency that owns it)
 app.get('/api/docs/:kind/:id/:field', auth('ho', 'agency'), wrap(async (req, res) => {
@@ -536,7 +573,7 @@ app.get('/api/docs/:kind/:id/:field', auth('ho', 'agency'), wrap(async (req, res
   let doc = null;
   if (kind === 'valuer' && ['kycDoc', 'authorityLetter'].includes(field)) doc = await Valuer.findOne({ sysId: id });
   if (kind === 'agency' && field === 'agreementDoc') doc = await Agency.findOne({ agencyId: id });
-  if (!doc || !doc[field] || (doc.instId || DEFAULT_INST) !== instOf(req.user)) throw new HttpError(404, 'Document not found.');
+  if (!doc || !doc[field] || (doc.instId || DEFAULT_INST) !== instOf(req.user)) throw new HttpError(404, 'Document not found.'); // documents stay with the lender that collected them
   if (req.user.role === 'agency' && (doc.agencyId !== req.user.id)) throw new HttpError(403, 'You cannot view this document.');
   res.json({ dataUrl: doc[field] });
 }));
@@ -590,15 +627,15 @@ app.post('/api/glos', auth('ho'), wrap(async (req, res) => res.status(201).json(
 app.post('/api/agencies', auth('ho'), wrap(async (req, res) => res.status(201).json(strip(await createAgency(req.body, await getSettings(instOf(req.user)), req.user)))));
 // Bulk upload of branches, GLOs or agencies (rows already parsed from Excel/CSV in the browser)
 app.post('/api/bulk/:kind', auth('ho'), wrap(async (req, res) => {
-  const make = { branches: createBranch, glos: createGlo, agencies: createAgency }[req.params.kind];
+  const make = { branches: createBranch, glos: createGlo, agencies: createAgency, regions: createRegion }[req.params.kind];
   if (!make) throw new HttpError(404, 'Unknown upload type.');
   const s = await getSettings(instOf(req.user));
   const rows = Array.isArray(req.body.rows) ? req.body.rows.slice(0, 500) : [];
   if (!rows.length) throw new HttpError(400, 'The file has no rows.');
   const created = [], errors = [];
   for (let i = 0; i < rows.length; i++) {
-    try { const d = await make(rows[i], s, req.user); created.push(d.branchCode || d.employeeId || d.agencyId); }
-    catch (e) { errors.push({ row: rows[i]._row || i + 2, name: str(rows[i].branchName || rows[i].fullName || rows[i].agencyName || rows[i].branchCode || rows[i].employeeId), message: e.code === 11000 ? 'This ID already exists.' : e.message }); }
+    try { const d = await make(rows[i], s, req.user); created.push(d.branchCode || d.employeeId || d.agencyId || d.userId); }
+    catch (e) { errors.push({ row: rows[i]._row || i + 2, name: str(rows[i].branchName || rows[i].fullName || rows[i].agencyName || rows[i].branchCode || rows[i].employeeId || rows[i].area), message: e.code === 11000 ? 'This ID already exists.' : e.message }); }
   }
   res.json({ created, errors });
 }));
@@ -628,9 +665,10 @@ async function createValuer(user, b, s) {
   if (!(lat > -90 && lat < 90 && lng > -180 && lng < 180) || (!lat && !lng)) throw new HttpError(400, `Base location missing for ${b.name}. Enter an address and press Locate, or give latitude and longitude.`);
   const agencyId = user.role === 'agency' ? user.id : (b.agencyId || null);
   if (agencyId && !(await Agency.findOne({ agencyId, ...inInst(user) }))) throw new HttpError(400, `Agency ${agencyId} not found.`);
-  // One person, one agency at a time (within this institution): refuse if the same KYC ID or mobile is already active elsewhere
-  const same = await findSamePerson(b, null, instOf(user));
+  // One person, one record: refuse if the same KYC ID or mobile is already active, here or with another lender
+  const same = await findSamePerson(b);
   const live = same.find(v => v.active !== false && v.approval !== 'rejected');
+  if (live && !servesInst(live, instOf(user))) throw new HttpError(409, `${b.name} is already on BookMyValuer as ${live.sysId} with another lender. ${user.role === 'ho' ? 'Use "Link a valuer from another lender" (Onboarding, Valuers) to add them to your branches with the same login.' : 'Ask your head office to link them, or ask the other lender to disengage them first.'}`);
   if (live) throw new HttpError(409, `${b.name} looks like ${live.name} (${live.sysId}), already registered ${await agencyLabel(live.agencyId)} (same ${kycKey(b.kycIdNumber) && kycKey(live.kycIdNumber) === kycKey(b.kycIdNumber) ? 'KYC ID' : 'mobile number'}). A valuer can be with only one agency at a time; that agency or head office must disengage them first.`);
   const earlier = same.filter(v => v.active === false).sort((x, y) => new Date(x.disengagedAt || 0) - new Date(y.disengagedAt || 0));
   const sysId = String(b.sysId || '').trim() || await nextId(Valuer, 'sysId', s.valuerIdPrefix, 3);
@@ -638,7 +676,7 @@ async function createValuer(user, b, s) {
   const created = await Valuer.create({
     previousSysIds: [...new Set(earlier.flatMap(v => [...(v.previousSysIds || []), v.sysId]))],
     previousAgencies: [...new Set(earlier.flatMap(v => [...(v.previousAgencies || []), v.agencyId || 'INDEPENDENT']))],
-    sysId, name: String(b.name).trim(), instId: instOf(user), contactMobile: b.contactMobile, email: b.email, baseAddress: b.baseAddress, lat, lng, agencyId,
+    sysId, name: String(b.name).trim(), instId: instOf(user), instIds: [instOf(user)], contactMobile: b.contactMobile, email: b.email, baseAddress: b.baseAddress, lat, lng, agencyId,
     branchCodes: list(b.branchCodes), cities: list(b.cities), kycIdType: b.kycIdType, kycIdNumber: b.kycIdNumber,
     kycDoc: fileField(b.kycDoc, 'KYC copy'), authorityLetter: fileField(b.authorityLetter, 'Authority letter'),
     approval: pending ? 'pending' : 'approved', addedBy: `${user.role}:${user.id}`,
@@ -669,9 +707,13 @@ app.post('/api/valuers/bulk', auth('ho', 'agency'), wrap(async (req, res) => {
   if (created.length && pending) await notify([hoKey(req.user)], 'approval', 'Valuers waiting for approval', `${req.user.name} uploaded ${created.length} valuers. Review them under Onboarding, Approvals.`);
   res.json({ created, errors, pending });
 }));
-async function valuerForManager(req) {
+// home = the lender that added the valuer; a lender that only linked the valuer may change its own branch mapping or unlink
+async function valuerForManager(req, allowLinked = false) {
   const v = await Valuer.findOne({ sysId: req.params.id });
-  if (!v || (v.instId || DEFAULT_INST) !== instOf(req.user)) throw new HttpError(404, 'Valuer not found.');
+  if (!v || !servesInst(v, instOf(req.user))) throw new HttpError(404, 'Valuer not found.');
+  const home = (v.instId || DEFAULT_INST) === instOf(req.user);
+  if (!home && !allowLinked) throw new HttpError(403, `${v.name} (${v.sysId}) was added by another lender, which approves and disengages them. You can change which of your branches they serve, or unlink them.`);
+  req.isHomeLender = home;
   if (req.user.role === 'agency' && v.agencyId !== req.user.id) throw new HttpError(403, 'This valuer is not in your agency.');
   return v;
 }
@@ -697,15 +739,48 @@ app.post('/api/valuers/:id/disengage', auth('ho', 'agency'), wrap(async (req, re
 }));
 app.post('/api/valuers/:id/reengage', auth('ho'), wrap(async (req, res) => {
   const v = await valuerForManager(req);
-  const live = (await findSamePerson(v, v.sysId, v.instId)).find(x => x.active !== false && x.approval !== 'rejected');
+  const live = (await findSamePerson(v, v.sysId)).find(x => x.active !== false && x.approval !== 'rejected');
   if (live) throw new HttpError(409, `${v.name} is now registered as ${live.sysId} ${await agencyLabel(live.agencyId)}. Disengage that record first.`);
   v.active = true; v.status = 'available'; v.disengagedReason = undefined; v.disengagedAt = undefined; await v.save();
   res.json(strip(v));
 }));
 app.put('/api/valuers/:id/mapping', auth('ho', 'agency'), wrap(async (req, res) => {
-  const v = await valuerForManager(req);
-  v.branchCodes = list(req.body.branchCodes); v.cities = list(req.body.cities); await v.save();
+  const v = await valuerForManager(req, true);
+  // each lender sets only its own branches; codes for the other lenders' branches are kept
+  const mine = await instBranchCodes(instOf(req.user));
+  const wanted = list(req.body.branchCodes).map(c => c.toUpperCase());
+  const bad = wanted.filter(c => !mine.has(c));
+  if (bad.length) throw new HttpError(400, `Branch ${bad.join(', ')} not found.`);
+  v.branchCodes = [...(v.branchCodes || []).filter(c => !mine.has(c)), ...wanted];
+  if (req.isHomeLender) v.cities = list(req.body.cities); // cities stay with the home lender
+  await v.save();
   res.json(strip(v));
+}));
+// Link a valuer who already works for another lender: same person, same login, now also offered to this lender's branches.
+// Two of valuer ID, mobile and KYC ID number must match, so a lender can only link someone it knows.
+app.post('/api/valuers/link', auth('ho'), wrap(async (req, res) => {
+  const inst = instOf(req.user), b = req.body;
+  const id = str(b.sysId).toUpperCase(), m = mobileKey(b.contactMobile), k = kycKey(b.kycIdNumber);
+  const score = v => (id && v.sysId === id ? 1 : 0) + (m && mobileKey(v.contactMobile) === m ? 1 : 0) + (k && kycKey(v.kycIdNumber) === k ? 1 : 0);
+  const v = (await Valuer.find({ active: { $ne: false }, approval: 'approved' })).find(x => score(x) >= 2);
+  if (!v) throw new HttpError(404, 'No active valuer matches. Give two of: valuer ID, mobile number, KYC ID number (as registered with the other lender).');
+  if (servesInst(v, inst)) throw new HttpError(409, `${v.name} (${v.sysId}) already works for you.`);
+  const mine = await instBranchCodes(inst);
+  const codes = list(b.branchCodes).map(c => c.toUpperCase());
+  const bad = codes.filter(c => !mine.has(c));
+  if (bad.length) throw new HttpError(400, `Branch ${bad.join(', ')} not found.`);
+  v.instIds = [...lendersOf(v), inst]; v.branchCodes = [...(v.branchCodes || []), ...codes]; await v.save();
+  const lender = await institutionOf(inst);
+  await notify([`valuer:${v.sysId}`, hoKey({ instId: v.instId })], 'linked', 'Valuer linked to another lender', `${lender.name} added ${v.name} (${v.sysId}) to its branches. The valuer will get requests from both, with the same login.`);
+  res.json(strip(v));
+}));
+app.post('/api/valuers/:id/unlink', auth('ho'), wrap(async (req, res) => {
+  const v = await valuerForManager(req, true), inst = instOf(req.user);
+  if (req.isHomeLender) throw new HttpError(400, 'This valuer was added by you. Disengage them instead.');
+  if (v.status === 'engaged' && await Booking.findOne({ valuerSysId: v.sysId, instId: inst, status: { $in: ['requested', 'accepted', 'arrived', 'in_progress'] } })) throw new HttpError(400, `${v.name} is on a job at one of your branches. Unlink after it is finished.`);
+  const mine = await instBranchCodes(inst);
+  v.instIds = lendersOf(v).filter(x => x !== inst); v.branchCodes = (v.branchCodes || []).filter(c => !mine.has(c)); await v.save();
+  res.json({ ok: true, sysId: v.sysId });
 }));
 
 // ---------- Matching: valuers near the GLO's branch ----------
@@ -737,7 +812,10 @@ app.post('/api/bookings', auth('glo'), wrap(async (req, res) => {
   const branch = await Branch.findOne({ branchCode: req.user.branchCode });
   if (!branch) throw new HttpError(400, 'Your branch was not found.');
   const v = await Valuer.findOne({ sysId: valuerSysId });
-  if (!v || !bookable(v) || !servesBranch(v, branch) || (v.instId || DEFAULT_INST) !== (branch.instId || DEFAULT_INST)) throw new HttpError(400, 'This valuer is not available for your branch.');
+  if (!v || !bookable(v) || !servesInst(v, branch.instId) || !servesBranch(v, branch, await instBranchCodes(branch.instId))) throw new HttpError(400, 'This valuer is not available for your branch.');
+  // a valuer shared from another lender works directly for this lender: their agency there is not this lender's agency
+  const vAgency = v.agencyId ? await Agency.findOne({ agencyId: v.agencyId }) : null;
+  const agencyId = vAgency && (vAgency.instId || DEFAULT_INST) === (branch.instId || DEFAULT_INST) ? v.agencyId : null;
   if (v.status !== 'available' || isPaused(v)) throw new HttpError(400, `${v.name} is not available right now.`);
   if (v.blacklistedBranchCodes.includes(branch.branchCode)) throw new HttpError(400, 'This valuer is blocked for your branch.');
   // Record whether the GLO picked the nearest available valuer (for risk & compliance)
@@ -747,12 +825,12 @@ app.post('/api/bookings', auth('glo'), wrap(async (req, res) => {
   const [bLng, bLat] = branch.location.coordinates;
   const booking = await Booking.create({
     bookingId: 'BK-' + Math.floor(100000 + Math.random() * 900000), refId: await nextRefId(), repeatOf: repeatOf || undefined, instId: branch.instId || DEFAULT_INST,
-    branchCode: branch.branchCode, gloId: req.user.id, valuerSysId: v.sysId, agencyId: v.agencyId,
+    branchCode: branch.branchCode, gloId: req.user.id, valuerSysId: v.sysId, agencyId,
     lan: String(lan || '').trim(), customerName: String(customerName || '').trim().slice(0, 120) || undefined, distanceKm: Math.round(km(bLat, bLng, v.lat, v.lng) * 100) / 100,
     pickedRank: rank || null, nearestValuerSysId: avail[0] && avail[0].v.sysId, nearestDistanceKm: avail[0] && Math.round(avail[0].distanceKm * 100) / 100
   });
   v.status = 'engaged'; await v.save();
-  await notify([`valuer:${v.sysId}`, v.agencyId && `agency:${v.agencyId}`, hoKey(req.user)], 'requested', 'New valuation request',
+  await notify([`valuer:${v.sysId}`, agencyId && `agency:${agencyId}`, hoKey(req.user)], 'requested', 'New valuation request',
     `${branch.bankName || DEMO_BANK}, ${branch.branchName}: ${tag(booking)}, ${booking.distanceKm} km away. Requested by ${req.user.name}.`, booking.bookingId);
   await notify([`glo:${req.user.id}`], 'sent', 'Request sent', `${tag(booking)} sent to ${v.name}. Waiting for them to accept.`, booking.bookingId);
   res.status(201).json(booking);
@@ -996,7 +1074,7 @@ app.get('/api/ratings', auth(), wrap(async (req, res) => {
   const match = { rating: { $gte: 1 }, ...inInst(req.user) };
   if (req.user.role === 'agency') match.agencyId = req.user.id;
   const rows = await Booking.aggregate([{ $match: match }, { $group: { _id: '$valuerSysId', avg: { $avg: '$rating' }, n: { $sum: 1 } } }]);
-  const valuers = await Valuer.find(req.user.role === 'agency' ? { agencyId: req.user.id } : inInst(req.user));
+  const valuers = await Valuer.find(req.user.role === 'agency' ? { agencyId: req.user.id } : valuerInInst(req.user));
   const done = await Booking.aggregate([{ $match: { status: { $in: DONE }, ...inInst(req.user) } }, { $group: { _id: '$valuerSysId', n: { $sum: 1 } } }]);
   const map = Object.fromEntries(rows.map(r => [r._id, r]));
   const doneMap = Object.fromEntries(done.map(r => [r._id, r.n]));
@@ -1111,8 +1189,15 @@ async function seedExtraInstitution(instId, sampleCount = 30) {
   await Agency.create({ agencyId: aid, agencyName: aname, instId, officerName: officer, contactMobile: `+91 99000 2000${aid.slice(-1)}`, gstin: `29ABCDE${1000 + Number(aid.slice(-1))}F1Z${aid.slice(-1)}`, pan: `ABCDE${1000 + Number(aid.slice(-1))}F`,
     address: `Gandhi Bazaar, ${CITY}`, cities: [CITY], payout, passwordHash: pw(), contractExpiry: new Date(Date.now() + 240 * 86400000) });
   await Valuer.insertMany(d.valuers.map(([id, name], i) => { const [, , lat, lng] = d.branches[i % d.branches.length];
-    return { sysId: id, name, instId, contactMobile: `+91 97401 ${String(40001 + Number(id.slice(3)))}`, cities: [CITY], ...spread(lat, lng, i + 3), agencyId: aid, status: 'available', approval: 'approved', active: true, addedBy: `ho:${d.ho[0]}`, passwordHash: pw() }; }));
+    return { sysId: id, name, instId, instIds: [instId], contactMobile: `+91 97401 ${String(40001 + Number(id.slice(3)))}`, cities: [CITY], ...spread(lat, lng, i + 3), agencyId: aid, status: 'available', approval: 'approved', active: true, addedBy: `ho:${d.ho[0]}`, passwordHash: pw() }; }));
+  await linkDemoShared(instId);
   return sampleCount ? addSampleCases(sampleCount, 30, instId) : { created: 0 };
+}
+// Demo: two of the bank's independent valuers also work for the NBFC and the co-operative bank (same login)
+const DEMO_SHARED = { INST02: 'VAL016', INST03: 'VAL017' };
+async function linkDemoShared(instId) {
+  const v = await Valuer.findOne({ sysId: DEMO_SHARED[instId], instId: DEFAULT_INST, agencyId: null });
+  if (v && !lendersOf(v).includes(instId)) { v.instIds = [...lendersOf(v), instId]; await v.save(); }
 }
 
 async function seedDemo() {
@@ -1137,7 +1222,7 @@ async function seedDemo() {
   const valuers = VALUER_NAMES.map((name, i) => {
     const [, , lat, lng] = DEMO_BRANCHES[i % 5];
     return {
-      sysId: `VAL${String(i + 1).padStart(3, '0')}`, name, instId: DEFAULT_INST, contactMobile: `+91 97400 ${String(30001 + i)}`, cities: [CITY], ...spread(lat, lng, i),
+      sysId: `VAL${String(i + 1).padStart(3, '0')}`, name, instId: DEFAULT_INST, instIds: [DEFAULT_INST], contactMobile: `+91 97400 ${String(30001 + i)}`, cities: [CITY], ...spread(lat, lng, i),
       agencyId: i < 15 ? AGENCIES[Math.floor(i / 5)][0] : null, status: 'available', approval: 'approved', active: true, addedBy: 'ho:HO001', passwordHash: pw()
     };
   });
@@ -1159,10 +1244,12 @@ async function addSampleCases(count = 100, days = 30, instId = DEFAULT_INST) {
   const R = rng(20261130 + (await Booking.countDocuments()));
   const pick = arr => arr[Math.floor(R() * arr.length)], between = (a, b) => a + R() * (b - a);
   const q = { instId };
-  const [branches, glos, valuers, agencies, s] = await Promise.all([Branch.find(q), GloUser.find(q), Valuer.find(q), Agency.find(q), getSettings(instId)]);
+  const [branches, glos, valuers, agencies, s] = await Promise.all([Branch.find(q), GloUser.find(q), Valuer.find({ instIds: instId }), Agency.find(q), getSettings(instId)]);
+  const codes = new Set(branches.map(b => b.branchCode));
   const pool = valuers.filter(v => bookable(v));
   if (!branches.length || !pool.length) throw new HttpError(400, 'Add branches and valuers before generating sample cases.');
   const payoutOf = Object.fromEntries(agencies.map(a => [a.agencyId, a.payout]));
+  const agencyHere = v => (v.agencyId && payoutOf[v.agencyId] ? v.agencyId : null); // a shared valuer's agency belongs to another lender
   // working-hour request times over the last `days` days (IST, Mon-Sat), oldest first
   const now = Date.now(), times = [];
   while (times.length < count) {
@@ -1174,14 +1261,15 @@ async function addSampleCases(count = 100, days = 30, instId = DEFAULT_INST) {
   times.sort((a, b) => a - b);
   const usedIds = new Set((await Booking.find({}).select('bookingId').lean()).map(b => b.bookingId));
   const refCounters = {}, docs = [], declineCount = {};
-  const blockedPick = pool.find(v => !v.agencyId) || pool[pool.length - 1]; // one valuer racks up declines at one branch, to show a block
+  const own = pool.filter(v => (v.instId || DEFAULT_INST) === instId);
+  const blockedPick = own.find(v => !v.agencyId) || own[own.length - 1] || pool[pool.length - 1]; // one valuer racks up declines at one branch, to show a block
   for (let i = 0; i < times.length; i++) {
     const t = new Date(times[i]);
     // Whitefield gets one dominant valuer, so the concentration flag shows
     const branch = i % 9 === 0 ? branches.find(b => /Whitefield/.test(b.branchName)) || pick(branches) : branches[i % branches.length];
     const [bLng, bLat] = branch.location.coordinates;
     const glo = pick(glos.filter(g => g.allocatedBranchCode === branch.branchCode).concat(glos.length ? [] : [])) || glos[0];
-    const all = pool.filter(v => servesBranch(v, branch)).map(v => ({ v, d: km(bLat, bLng, v.lat, v.lng) })).sort((a, b) => a.d - b.d);
+    const all = pool.filter(v => servesBranch(v, branch, codes)).map(v => ({ v, d: km(bLat, bLng, v.lat, v.lng) })).sort((a, b) => a.d - b.d);
     if (!all.length || !glo) continue;
     // who was free at that moment: each valuer is busy or offline about 65% of the time
     const whitefield = /Whitefield/.test(branch.branchName);
@@ -1195,7 +1283,7 @@ async function addSampleCases(count = 100, days = 30, instId = DEFAULT_INST) {
     if (refCounters[prefix] == null) { const last = await Booking.findOne({ refId: new RegExp('^' + prefix + '-') }).sort({ refId: -1 }).select('refId').lean(); refCounters[prefix] = last ? parseInt(last.refId.split('-')[2], 10) : 0; }
     let bookingId; do { bookingId = 'BK-' + Math.floor(100000 + R() * 900000); } while (usedIds.has(bookingId)); usedIds.add(bookingId);
     const b = { bookingId, refId: `${prefix}-${String(++refCounters[prefix]).padStart(4, '0')}`, instId, branchCode: branch.branchCode, gloId: glo.employeeId,
-      valuerSysId: v.sysId, agencyId: v.agencyId, distanceKm: Math.round(d * 100) / 100, pickedRank: rank, nearestValuerSysId: near[0].v.sysId,
+      valuerSysId: v.sysId, agencyId: agencyHere(v), distanceKm: Math.round(d * 100) / 100, pickedRank: rank, nearestValuerSysId: near[0].v.sysId,
       nearestDistanceKm: Math.round(near[0].d * 100) / 100, requestedAt: t, timestamp: t, trackingMode: 'gps', sample: true,
       customerName: R() < 0.5 ? pick(CUSTOMER_NAMES) : undefined };
     const at = mins => new Date(t.getTime() + mins * 60000);
@@ -1229,7 +1317,7 @@ async function addSampleCases(count = 100, days = 30, instId = DEFAULT_INST) {
           const o = R(), outcome = o < 0.74 ? 'disbursed' : o < 0.9 ? 'not_interested' : 'rejected';
           const loan = outcome === 'disbursed' ? Math.round(value * between(0.6, 0.75) / 1000) * 1000 : null;
           Object.assign(b, { status: 'closed_' + outcome, lan: 'GL26' + String(10000000 + Math.floor(R() * 89999999)), loanAmount: loan,
-            fee: computeFee(v.agencyId ? payoutOf[v.agencyId] : s.independentPayout, outcome, loan),
+            fee: computeFee(agencyHere(v) ? payoutOf[v.agencyId] : s.independentPayout, outcome, loan),
             closedAt: at(valued + (outcome === 'disbursed' ? between(12, 55) : between(3, 15))),
             closeReason: outcome === 'rejected' ? pick(REJECT_REASONS) : outcome === 'not_interested' ? pick(NI_REASONS) : undefined });
           if (R() < 0.8) { const r = late > s.lateGraceMins ? pick([2, 3, 3]) : pick([4, 4, 5, 5, 5, 3]); Object.assign(b, { rating: r, ratedAt: b.closedAt, ratingComment: r <= 3 ? 'Arrived much later than promised' : '' }); }
@@ -1246,7 +1334,7 @@ async function addSampleCases(count = 100, days = 30, instId = DEFAULT_INST) {
     const prefix = refPrefix(t);
     if (refCounters[prefix] == null) refCounters[prefix] = 0;
     let bookingId; do { bookingId = 'BK-' + Math.floor(100000 + R() * 900000); } while (usedIds.has(bookingId)); usedIds.add(bookingId);
-    docs.push({ bookingId, refId: `${prefix}-${String(++refCounters[prefix]).padStart(4, '0')}`, instId, branchCode: indira.branchCode, gloId: gl.employeeId, valuerSysId: blockedPick.sysId, agencyId: blockedPick.agencyId,
+    docs.push({ bookingId, refId: `${prefix}-${String(++refCounters[prefix]).padStart(4, '0')}`, instId, branchCode: indira.branchCode, gloId: gl.employeeId, valuerSysId: blockedPick.sysId, agencyId: agencyHere(blockedPick),
       distanceKm: Math.round(km(indira.location.coordinates[1], indira.location.coordinates[0], blockedPick.lat, blockedPick.lng) * 100) / 100, status: 'rejected', requestedAt: t, timestamp: t, respondedAt: new Date(t.getTime() + 60000), sample: true });
     declineCount[blockedPick.sysId] = (declineCount[blockedPick.sysId] || 0) + 1;
   }
@@ -1281,7 +1369,10 @@ async function upgradeData() {
   for (const M of [Branch, GloUser, Agency, Valuer, Booking, HoUser]) await M.updateMany({ $or: [{ instId: { $exists: false } }, { instId: null }] }, { instId: DEFAULT_INST });
   await Branch.updateMany({ instId: DEFAULT_INST, $or: [{ state: { $exists: false } }, { state: null }, { state: '' }], city: /^(bengaluru|bangalore)$/i }, DEMO_GEO);
   await seedRegions();
+  // v10: valuers can work for several lenders
+  for (const v of await Valuer.find({ $or: [{ instIds: { $exists: false } }, { instIds: { $size: 0 } }] })) { v.instIds = [v.instId || DEFAULT_INST]; await v.save(); }
   for (const instId of Object.keys(EXTRA_DEMO)) if (!(await Branch.countDocuments({ instId }))) console.log(`Seeding demo ${instId}:`, await seedExtraInstitution(instId));
+  if (!(await Institution.findOne({ instId: DEFAULT_INST, sharedDemoDone: true }))) { for (const instId of Object.keys(DEMO_SHARED)) await linkDemoShared(instId); await Institution.updateOne({ instId: DEFAULT_INST }, { sharedDemoDone: true }); }
   await getSettings();
   await Branch.updateMany({ $or: [{ bankName: 'BMV Demo Bank' }, { bankName: { $exists: false } }, { bankName: null }] }, { bankName: DEMO_BANK });
   await Valuer.updateMany({ approval: { $exists: false } }, { approval: 'approved' });
