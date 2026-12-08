@@ -39,7 +39,7 @@
     </div>
     <div>
       <span class="lbl">Log in as</span>
-      <div id="role-picker" class="grid grid-cols-4 gap-1 bg-slate-950 p-1 rounded-xl border border-slate-800 text-xs"></div>
+      <div id="role-picker" class="grid grid-cols-5 gap-1 bg-slate-950 p-1 rounded-xl border border-slate-800 text-xs"></div>
     </div>
     <form id="login-form" class="space-y-3">
       <div><label class="lbl" id="login-id-label">Employee ID</label><input id="login-id" class="inp" autocomplete="username" required></div>
@@ -50,10 +50,15 @@
     <details class="text-xs text-slate-400 border-t border-slate-800 pt-3">
       <summary class="cursor-pointer">Demo accounts (password: demo123)</summary>
       <div class="mt-2 space-y-1 font-mono text-[11px]">
-        <div>HO: HO001</div>
-        <div>GLO: GLO101–GLO110 (2 per branch)</div>
+        <div class="text-slate-300 font-sans">Aurum Bank (bank)</div>
+        <div>HO: HO001 · GLO: GLO101–GLO110</div>
         <div>Valuer: VAL001–VAL020 (VAL016–020 independent)</div>
         <div>Agency: AG01, AG02, AG03</div>
+        <div>Regional: ZN001 (South zone), ST001 (Karnataka), DT001 (Bengaluru Urban district), CT001 (Bengaluru city)</div>
+        <div class="text-slate-300 font-sans pt-1">Hemadri Finance (NBFC)</div>
+        <div>HO: HO002 · GLO: GLO201, GLO202 · Agency: AG04 · Valuer: VAL021–VAL023</div>
+        <div class="text-slate-300 font-sans pt-1">Sampada Co-operative Bank</div>
+        <div>HO: HO003 · GLO: GLO301, GLO302 · Agency: AG05 · Valuer: VAL024–VAL026</div>
       </div>
       <p class="mt-2">Each browser tab keeps its own login, so you can open GLO, Valuer and Agency side by side.</p>
     </details>
@@ -91,8 +96,12 @@
 <script>
 {
 const API = '/api';
-const ROLES = { glo: ['GLO', 'Employee ID', 'GLO101'], valuer: ['Valuer', 'Valuer ID', 'VAL001'], agency: ['Agency', 'Agency ID', 'AG01'], ho: ['Head Office', 'HO user ID', 'HO001'] };
-const ROLE_STYLE = { glo: 'text-purple-300 border-purple-500/40 bg-purple-500/10', valuer: 'text-emerald-300 border-emerald-500/40 bg-emerald-500/10', agency: 'text-amber-300 border-amber-500/40 bg-amber-500/10', ho: 'text-blue-300 border-blue-500/40 bg-blue-500/10' };
+const ROLES = { glo: ['GLO', 'Employee ID', 'GLO101'], valuer: ['Valuer', 'Valuer ID', 'VAL001'], agency: ['Agency', 'Agency ID', 'AG01'], region: ['Regional', 'Regional user ID', 'ZN001'], ho: ['Head Office', 'HO user ID', 'HO001'] };
+const ROLE_STYLE = { glo: 'text-purple-300 border-purple-500/40 bg-purple-500/10', valuer: 'text-emerald-300 border-emerald-500/40 bg-emerald-500/10', agency: 'text-amber-300 border-amber-500/40 bg-amber-500/10', region: 'text-teal-300 border-teal-500/40 bg-teal-500/10', ho: 'text-blue-300 border-blue-500/40 bg-blue-500/10' };
+const CATEGORY = { bank: 'Bank', nbfc: 'NBFC', coop: 'Co-operative bank' };
+const LEVEL = { zone: 'Zone', state: 'State', district: 'District', city: 'City' };
+const areaName = u => u.level === 'zone' ? `${u.area} zone` : u.level === 'state' ? `${u.area} state` : u.level === 'district' ? `${u.area} district` : `${u.area} city`;
+const geoText = b => [b.city, b.district && b.district !== b.city ? b.district : '', b.state, b.zone && b.zone + ' zone'].filter(Boolean).join(' · ');
 const STATUS = {
   requested: ['Awaiting valuer', 'text-blue-300 border-blue-500/30 bg-blue-500/10'],
   accepted: ['Valuer en route', 'text-cyan-300 border-cyan-500/30 bg-cyan-500/10'],
@@ -411,7 +420,8 @@ const TABS = {
   glo: [['book', 'Book a valuer', 'map-pin'], ['bookings', 'My bookings', 'list']],
   valuer: [['requests', 'My requests', 'bell'], ['history', 'History', 'history']],
   agency: [['team', 'My valuers', 'users'], ['bookings', 'Bookings', 'list'], ['billing', 'Billing', 'receipt']],
-  ho: [['overview', 'Overview', 'layout-dashboard'], ['bookings', 'All bookings', 'list'], ['compliance', 'Risk & compliance', 'sliders'], ['billing', 'Billing', 'receipt'], ['onboarding', 'Onboarding', 'user-plus']]
+  ho: [['overview', 'Overview', 'layout-dashboard'], ['bookings', 'All bookings', 'list'], ['compliance', 'Risk & compliance', 'sliders'], ['billing', 'Billing', 'receipt'], ['onboarding', 'Onboarding', 'user-plus']],
+  region: [['overview', 'Overview', 'layout-dashboard'], ['bookings', 'Bookings', 'list'], ['compliance', 'Risk & compliance', 'sliders'], ['branches', 'Branches', 'building-2']]
 };
 const NO_AUTO_REFRESH = new Set(['onboarding', 'team']); // forms live here; don't wipe them when a popup arrives
 function startApp() {
@@ -419,7 +429,8 @@ function startApp() {
   $('role-badge').className = 'pill ' + ROLE_STYLE[session.role];
   $('role-badge').textContent = ROLES[session.role][0];
   $('who-name').textContent = session.name;
-  $('who-sub').textContent = session.role === 'glo' ? `${session.id} · ${session.branchName}` : session.role === 'valuer' ? `${session.id} · ${session.agencyId ? session.agencyId : 'Independent'}` : session.id;
+  $('who-sub').textContent = session.role === 'glo' ? `${session.id} · ${session.branchName}` : session.role === 'valuer' ? `${session.id} · ${session.agencyId ? session.agencyId : 'Independent'}`
+    : session.role === 'region' ? `${session.id} · ${areaName(session)} · ${session.instName || ''}` : session.role === 'ho' ? `${session.id} · ${session.instName || ''} (${CATEGORY[session.category] || 'Bank'})` : session.id;
   $('ratings-btn').classList.toggle('hidden', session.role !== 'glo');
   $('nav').innerHTML = TABS[session.role].map(([k, label, icon]) => `<button data-tab="${k}" class="btn flex items-center gap-1.5 text-slate-400 hover:text-white"><i data-lucide="${icon}" class="w-3.5 h-3.5"></i>${label}</button>`).join('');
   $('nav').querySelectorAll('button').forEach(b => b.onclick = () => showTab(b.dataset.tab));
@@ -433,8 +444,8 @@ async function showTab(tab) {
   await refresh();
 }
 async function loadDirectory() {
-  const [branches, agencies, valuers, glos, settings] = await Promise.all([api('/branches'), api('/agencies'), api('/valuers'), session.role === 'valuer' ? [] : api('/glos'), api('/settings')]);
-  Object.assign(cache, { branches, agencies, valuers, glos, settings });
+  const [branches, agencies, valuers, glos, settings, geo] = await Promise.all([api('/branches'), api('/agencies'), api('/valuers'), session.role === 'valuer' ? [] : api('/glos'), api('/settings'), cache.geo || api('/geo')]);
+  Object.assign(cache, { branches, agencies, valuers, glos, settings, geo });
 }
 async function refresh(opts = {}) {
   if (!session) return;
@@ -447,7 +458,8 @@ async function refresh(opts = {}) {
       glo: { book: viewBook, bookings: viewGloBookings },
       valuer: { requests: viewValuerRequests, history: viewValuerHistory },
       agency: { team: viewAgencyTeam, bookings: viewAgencyBookings, billing: viewBilling },
-      ho: { overview: viewHoOverview, bookings: viewHoBookings, compliance: viewCompliance, billing: viewBilling, onboarding: viewOnboarding }
+      ho: { overview: viewHoOverview, bookings: viewHoBookings, compliance: viewCompliance, billing: viewBilling, onboarding: viewOnboarding },
+      region: { overview: viewHoOverview, bookings: viewHoBookings, compliance: viewCompliance, branches: viewRegionBranches }
     };
     cleanupMaps(); currentExport = null;
     if (session.role === 'valuer') { const me = await api('/valuers/me'); if (!me.hasFace || !me.ekyc || me.ekyc.status === 'none') { viewValuerSetup(me); icons(); return; } }
@@ -699,14 +711,14 @@ const BULK = {
     sample: () => [['', 'Example Valuer', '+91 90000 00000', 'valuer@example.com', 'PAN', 'ABCDE1234F', 'Shanti Nagar, Bengaluru', '12.9568', '77.5980', session.role === 'agency' ? session.id : 'AG01', 'DEMO0001|DEMO0003', 'Bengaluru']],
     note: () => `Separate several branch codes or cities with |. Rows without latitude and longitude are located from the address.${session.role === 'agency' ? ' The agency column is ignored; all rows go to your agency.' : ''}` },
   branches: { label: 'branches', one: 'branch', endpoint: '/bulk/branches', key: 'branchCode', geo: 'address',
-    headers: ['branchCode', 'branchName', 'locality', 'city', 'address', 'lat', 'lng', 'geofenceRadiusThreshold', 'operatingHoursWindow'],
-    alias: { code: 'branchCode', name: 'branchName', branch: 'branchName', latitude: 'lat', longitude: 'lng', geofence: 'geofenceRadiusThreshold', geofenceradius: 'geofenceRadiusThreshold', radius: 'geofenceRadiusThreshold', hours: 'operatingHoursWindow', operatinghours: 'operatingHoursWindow' },
-    sample: () => [['DEMO0010', 'HSR Layout Branch', 'HSR Layout', 'Bengaluru', '27th Main, HSR Layout, Bengaluru', '12.9116', '77.6474', '50', '09:30 AM - 04:30 PM']],
-    note: () => 'Rows without latitude and longitude are located from the address. Geofence radius is in metres (default 50).' },
+    headers: ['branchCode', 'branchName', 'locality', 'city', 'district', 'state', 'zone', 'address', 'lat', 'lng', 'geofenceRadiusThreshold', 'operatingHoursWindow'],
+    alias: { code: 'branchCode', name: 'branchName', branch: 'branchName', latitude: 'lat', longitude: 'lng', geofence: 'geofenceRadiusThreshold', geofenceradius: 'geofenceRadiusThreshold', radius: 'geofenceRadiusThreshold', hours: 'operatingHoursWindow', operatinghours: 'operatingHoursWindow', region: 'zone' },
+    sample: () => [['DEMO0010', 'HSR Layout Branch', 'HSR Layout', 'Bengaluru', 'Bengaluru Urban', 'Karnataka', 'South', '27th Main, HSR Layout, Bengaluru', '12.9116', '77.6474', '50', '09:30 AM - 04:30 PM']],
+    note: () => 'Rows without latitude and longitude are located from the address. Geofence radius is in metres (default 50). State must be an Indian state or union territory; zone (North, South, East or West) can be left blank and is then set from the state.' },
   glos: { label: 'GLOs', one: 'GLO', endpoint: '/bulk/glos', key: 'employeeId',
     headers: ['employeeId', 'fullName', 'contactMobile', 'email', 'roleDesignation', 'branchCode'],
     alias: { id: 'employeeId', empid: 'employeeId', name: 'fullName', mobile: 'contactMobile', role: 'roleDesignation', designation: 'roleDesignation', branch: 'branchCode', allocatedbranchcode: 'branchCode' },
-    sample: () => [['GLO201', 'Example GLO', '+91 98450 00000', 'glo@example.com', 'Primary GLO', 'DEMO0001']],
+    sample: () => [['GLO120', 'Example GLO', '+91 98450 00000', 'glo@example.com', 'Primary GLO', 'DEMO0001']],
     note: () => 'The branch must already exist, so upload branches first. GLOs log in with the password demo123.' },
   agencies: { label: 'agencies', one: 'agency', endpoint: '/bulk/agencies', key: 'agencyName',
     headers: ['agencyId', 'agencyName', 'officerName', 'contactMobile', 'email', 'gstin', 'pan', 'address', 'cities', 'payoutMode', 'disbursedPerCase', 'percent', 'notInterestedPerCase', 'rejectedPerCase', 'slabs', 'contractExpiry'],
@@ -844,7 +856,7 @@ async function viewValuerRequests() {
   valuerOpen = open;
   const cards = open.map(b => `<div class="card p-4 space-y-3 ${b.status === 'requested' ? 'border-amber-500/50' : b.status === 'accepted' ? 'border-cyan-500/40' : 'border-yellow-500/40'}">
     <div class="flex justify-between items-start"><div><div class="text-[11px] text-slate-400">${esc(b.bookingId)} · ${time(b.requestedAt)}</div><div class="font-bold text-lg">${esc(branchName(b.branchCode))}</div></div>${pill(b.status)}</div>
-    <div class="grid grid-cols-2 gap-x-3 gap-y-3 text-xs"><div><div class="lbl">Bank</div><div class="font-semibold">${esc(b.bankName || '—')}</div></div><div><div class="lbl">GLO</div><div class="font-semibold">${esc(b.gloName || b.gloId)}</div></div>
+    <div class="grid grid-cols-2 gap-x-3 gap-y-3 text-xs"><div><div class="lbl">Lender</div><div class="font-semibold">${esc(b.bankName || '—')}</div></div><div><div class="lbl">GLO</div><div class="font-semibold">${esc(b.gloName || b.gloId)}</div></div>
       <div><div class="lbl">LAN · Ref ID</div><div class="font-mono">${esc(b.lan || '—')}</div><div class="font-mono text-[10px] text-slate-500">${esc(b.refId || '—')}</div></div><div><div class="lbl">Distance</div>${b.distanceKm ?? '—'} km</div></div>
     ${b.status === 'requested' ? `<div class="grid grid-cols-2 gap-2"><div><label class="lbl" for="eta-${esc(b.bookingId)}">ETA (min)</label><input id="eta-${esc(b.bookingId)}" data-keep type="number" min="1" class="inp" value="${Math.max(5, Math.round((b.distanceKm || 1) * 4))}"></div>
         <div><label class="lbl" for="trk-${esc(b.bookingId)}">Location sharing</label><select id="trk-${esc(b.bookingId)}" data-keep class="inp"><option value="simulated">Demo drive (60 s)</option><option value="gps">My phone's GPS</option></select></div></div>
@@ -947,8 +959,9 @@ async function viewHoOverview() {
   const avgResp = responded.length ? Math.round(responded.reduce((s, b) => s + (new Date(b.respondedAt) - new Date(b.requestedAt)), 0) / responded.length / 1000) : null;
   const valued = list.filter(b => b.valuationAmount);
   const total = valued.reduce((s, b) => s + (b.valuationAmount || 0), 0);
-  $('view').innerHTML = `<div class="flex flex-wrap gap-2 justify-between items-center mb-4"><h2 class="font-bold">Network overview</h2><div class="flex gap-2"><button class="btn bg-slate-800 hover:bg-slate-700" onclick="addSamples()">Add 100 sample cases</button><button class="btn bg-red-600/20 text-red-300 border border-red-500/30 hover:bg-red-600/30" onclick="resetDemo()">Reset demo data</button></div></div>
-  ${contractAlerts(cache.agencies)}
+  const isRegion = session.role === 'region';
+  $('view').innerHTML = `<div class="flex flex-wrap gap-2 justify-between items-center mb-4"><div><h2 class="font-bold">${isRegion ? `${esc(areaName(session))} overview` : 'Network overview'}</h2><div class="text-[11px] text-slate-400">${esc(session.instName || '')} · <span class="pill text-[10px] text-blue-300 border-blue-500/30 bg-blue-500/10">${esc(CATEGORY[session.category] || 'Bank')}</span>${isRegion ? ` · ${LEVEL[session.level]} office, view only · ${cache.branches.length} branches in this ${esc(session.level)}` : ''}</div></div>${isRegion ? '' : `<div class="flex gap-2"><button class="btn bg-slate-800 hover:bg-slate-700" onclick="addSamples()">Add 100 sample cases</button><button class="btn bg-red-600/20 text-red-300 border border-red-500/30 hover:bg-red-600/30" onclick="resetDemo()">Reset demo data</button></div>`}</div>
+  ${isRegion ? '' : contractAlerts(cache.agencies)}
   ${dateFilterBar(list, all.length, `overview-bookings-${ymd(new Date())}.csv`)}
   <p class="text-[11px] text-slate-500 -mt-2 mb-4">Booking figures below cover the selected period. Branches, valuers, the live counts and the map always show the network as it is now.</p>
   <div class="grid grid-cols-2 md:grid-cols-4 gap-4 mb-5">${stat('Branches', cache.branches.length, `${cache.glos.length} GLOs`)}${stat('Valuers', cache.valuers.filter(v => v.active !== false && v.approval === 'approved').length, `${cache.valuers.filter(v => v.status === 'available' && v.active !== false && v.approval === 'approved').length} available now`)}${stat('Agencies', cache.agencies.length, `${cache.valuers.filter(v => !v.agencyId).length} independent valuers`)}${stat('Value assessed', inr(total), `${valued.length} valuations`)}</div>
@@ -970,8 +983,8 @@ async function viewHoOverview() {
 }
 window.addSamples = () => openModal('Add 100 sample cases?', `<form class="space-y-3"><p class="text-sm text-slate-300">Adds about a month of made-up bookings for the demo: mostly disbursed cases, plus not-interested and rejected ones, declines, cancellations, late arrivals, a valuer with a high share at one branch and a blocked valuer. Nothing existing is deleted. Sample cases have made-up LANs and customer names.</p><p class="form-err text-xs text-red-400 hidden"></p><button type="submit" class="btn w-full bg-blue-600 hover:bg-blue-700 py-2.5">Add sample cases</button></form>`,
   async () => { const r = await api('/admin/sample-cases', { method: 'POST', body: { count: 100 } }); toast('Sample cases added', `${r.created} bookings added.`, 'completed'); refresh(); });
-window.resetDemo = () => openModal('Reset demo data?', `<form class="space-y-3"><p class="text-sm text-slate-300">This deletes all branches, users, valuers, bookings, ratings and settings, and recreates the demo set: 5 branches, 10 GLOs, 3 agencies, 20 valuers and about 100 sample cases from the last month. All passwords become demo123. This cannot be undone.</p><p class="form-err text-xs text-red-400 hidden"></p><button type="submit" class="btn w-full bg-red-600 hover:bg-red-700 py-2.5">Delete everything and reset</button></form>`,
-  async () => { const r = await api('/admin/reset-demo', { method: 'POST' }); toast('Demo data reset', `5 branches, 10 GLOs, 3 agencies, 20 valuers and ${r.sampleCases} sample cases created.`, 'completed'); refresh(); });
+window.resetDemo = () => openModal('Reset demo data?', `<form class="space-y-3"><p class="text-sm text-slate-300">This deletes all branches, users, valuers, bookings, ratings and settings for all three demo institutions, and recreates the demo set: the bank's 5 branches, 10 GLOs, 3 agencies, 20 valuers and about 100 sample cases, the four regional logins, and the NBFC's and the co-operative bank's 2 branches, 2 GLOs, 1 agency and 3 valuers each. All passwords become demo123. This cannot be undone.</p><p class="form-err text-xs text-red-400 hidden"></p><button type="submit" class="btn w-full bg-red-600 hover:bg-red-700 py-2.5">Delete everything and reset</button></form>`,
+  async () => { const r = await api('/admin/reset-demo', { method: 'POST' }); toast('Demo data reset', `Bank: 5 branches, 10 GLOs, 3 agencies, 20 valuers and ${r.sampleCases} sample cases. NBFC and co-operative bank: ${r.otherSampleCases} sample cases.`, 'completed'); refresh(); });
 async function viewHoBookings() {
   const list = await api('/bookings');
   const shown = applyDateFilter(list);
@@ -1006,6 +1019,18 @@ async function viewCompliance() {
   </div>`;
 }
 
+window.zoneForState = sel => { sel.form.zone.value = (cache.geo && cache.geo.zoneOfState[sel.value]) || ''; };
+// ---------- Regional office: branches in the area ----------
+async function viewRegionBranches() {
+  const all = await api('/bookings');
+  const list = applyDateFilter(all);
+  const rows = cache.branches.map(b => { const bk = list.filter(x => x.branchCode === b.branchCode); const glos = cache.glos.filter(g => g.allocatedBranchCode === b.branchCode);
+    return `<tr class="border-t border-slate-800"><td><div class="font-semibold">${esc(b.branchName)}</div><div class="text-[10px] font-mono text-slate-500">${esc(b.branchCode)}</div></td><td class="text-[11px] text-slate-400">${esc(geoText(b))}</td><td>${glos.map(g => esc(g.fullName)).join(', ') || '—'}</td>
+      <td>${bk.length}</td><td>${bk.filter(x => x.status === 'closed_disbursed').length}</td><td>${inr(bk.reduce((s, x) => s + (x.loanAmount || 0), 0))}</td><td>${bk.filter(x => x.status === 'requested' || x.status === 'accepted' || x.status === 'arrived').length}</td></tr>`; }).join('');
+  $('view').innerHTML = `<div class="card p-5"><h2 class="font-bold mb-1">Branches in ${esc(areaName(session))}</h2><p class="text-[11px] text-slate-500 mb-3">${cache.branches.length} branches of ${esc(session.instName || '')}. Booking figures cover the selected period.</p>
+    ${dateFilterBar(list, all.length, `${session.level}-${ymd(new Date())}.csv`)}${table(['Branch', 'Area', 'GLOs', 'Bookings', 'Disbursed', 'Loans', 'Open now'], rows || '<tr><td colspan="7" class="text-center text-slate-500 italic py-6">No branches in this area yet.</td></tr>')}</div>`;
+}
+
 // ---------- Onboarding (HO only) ----------
 let hoSub = 'branches';
 window.showSub = s => { hoSub = s; if (currentTab !== 'onboarding') showTab('onboarding'); else refresh(); };
@@ -1026,10 +1051,16 @@ async function viewOnboarding() {
   const s = cache.settings;
   let body = '';
   if (hoSub === 'branches') body = `<div class="grid lg:grid-cols-2 gap-5"><form id="branch-form" class="card p-5 space-y-2.5"><div class="font-bold text-sm">Add a branch</div>
-      <div class="grid sm:grid-cols-2 gap-2.5">${f('branchCode', 'Branch code', 'DEMO0006', true)}${f('branchName', 'Branch name', 'HSR Layout Branch', true)}${f('locality', 'Locality', 'HSR Layout')}${f('city', 'City', 'Bengaluru', true)}${f('geofenceRadiusThreshold', 'Geofence radius (m)', '50')}${f('operatingHoursWindow', 'Operating hours', '09:30 AM - 04:30 PM')}</div>
+      <div class="grid sm:grid-cols-2 gap-2.5">${f('branchCode', 'Branch code', 'DEMO0006', true)}${f('branchName', 'Branch name', 'HSR Layout Branch', true)}${f('locality', 'Locality', 'HSR Layout')}${f('geofenceRadiusThreshold', 'Geofence radius (m)', '50')}</div>
+      <div class="grid sm:grid-cols-2 gap-2.5"><div><label class="lbl">State *</label><select name="state" data-keep class="inp" required onchange="zoneForState(this)">${['<option value="">Select state</option>', ...Object.keys(cache.geo.zoneOfState).sort().map(n => `<option>${esc(n)}</option>`)].join('')}</select></div>
+        <div><label class="lbl">Zone</label><select name="zone" data-keep class="inp"><option value="">Follows the state</option>${cache.geo.zones.map(z => `<option>${z}</option>`).join('')}</select></div>
+        <div><label class="lbl">District *</label><input name="district" data-keep class="inp" list="district-list" placeholder="Bengaluru Urban" required><datalist id="district-list">${[...new Set(cache.branches.map(b => b.district).filter(Boolean))].map(d => `<option value="${esc(d)}">`).join('')}</datalist></div>
+        <div><label class="lbl">City *</label><input name="city" data-keep class="inp" list="city-list" placeholder="Bengaluru" required><datalist id="city-list">${[...new Set(cache.branches.map(b => b.city).filter(Boolean))].map(d => `<option value="${esc(d)}">`).join('')}</datalist></div>
+        ${f('operatingHoursWindow', 'Operating hours', '09:30 AM - 04:30 PM')}</div>
+      <p class="text-[11px] text-slate-500">Zone, state, district and city decide which regional offices see this branch. The zone is set from the state; change it only if your organisation maps that state to another zone.</p>
       ${addressBlock('address', 'Branch address', 'e.g. 27th Main, HSR Layout Sector 1, Bengaluru')}
       <p class="form-err text-xs text-red-400 hidden"></p><button class="btn w-full bg-blue-600 hover:bg-blue-700 py-2.5">Add branch</button></form>
-    ${subList('Branches', cache.branches.map(b => `<div class="flex justify-between p-2 rounded bg-slate-950 border border-slate-800"><span>${esc(b.branchName)}<div class="text-[10px] text-slate-500">${esc(b.locality || '')} ${esc(b.city || '')}</div></span><span class="font-mono text-slate-500">${esc(b.branchCode)}</span></div>`))}</div>`;
+    ${subList('Branches', cache.branches.map(b => `<div class="flex justify-between p-2 rounded bg-slate-950 border border-slate-800"><span>${esc(b.branchName)}<div class="text-[10px] text-slate-500">${esc(b.locality || '')}</div><div class="text-[10px] text-slate-400">${esc(geoText(b) || 'Region not set')}</div></span><span class="font-mono text-slate-500">${esc(b.branchCode)}</span></div>`))}</div>`;
   if (hoSub === 'glos') body = `<div class="grid lg:grid-cols-2 gap-5"><form id="glo-form" class="card p-5 space-y-2.5"><div class="font-bold text-sm">Add a GLO</div>
       <div class="grid sm:grid-cols-2 gap-2.5">${f('employeeId', 'Employee ID', 'GLO111', true)}${f('fullName', 'Full name', '', true)}${f('contactMobile', 'Mobile')}${f('email', 'Email', '', false, 'email')}
       <div><label class="lbl">Role</label><select name="roleDesignation" class="inp"><option>Primary GLO</option><option>Backup GLO</option><option>Branch Manager</option></select></div><div><label class="lbl">Branch *</label><select name="allocatedBranchCode" class="inp">${cache.branches.map(b => `<option value="${esc(b.branchCode)}">${esc(b.branchName)} (${esc(b.branchCode)})</option>`).join('')}</select></div></div>
@@ -1051,7 +1082,14 @@ async function viewOnboarding() {
       <div class="flex gap-2 items-start"><button class="btn bg-emerald-600 hover:bg-emerald-700" onclick="approveValuer('${esc(v.sysId)}')">Approve</button><button class="btn bg-red-600/20 text-red-300 border border-red-500/30" onclick="rejectValuer('${esc(v.sysId)}')">Reject</button></div></div>`).join('') || '<p class="text-slate-500 italic text-sm">Nothing waiting. New valuers added by agencies appear here.</p>'}</div></div>`;
   if (hoSub === 'bulk') body = `<div class="flex flex-wrap gap-1 bg-slate-950 p-1 rounded-xl border border-slate-800 text-xs mb-4 w-fit">${[['branches', 'Branches'], ['glos', 'GLOs'], ['agencies', 'Agencies'], ['valuers', 'Valuers']].map(([k, l]) => `<button data-bulk="${k}" class="btn ${bulkKind === k ? 'tab-on' : 'text-slate-400 hover:text-white'}" onclick="showBulk('${k}')">${l}</button>`).join('')}</div>
     <p class="text-xs text-slate-500 mb-4">Upload in this order: branches, then GLOs (they need a branch), then agencies, then valuers (they can name an agency and branches).</p><div class="max-w-5xl">${bulkCard(bulkKind)}</div>`;
-  if (hoSub === 'settings') body = `<form id="settings-form" class="card p-5 space-y-4 max-w-2xl"><div class="font-bold text-sm">Bank settings</div>
+  if (hoSub === 'settings') { const [inst, regions] = await Promise.all([api('/institution'), api('/regions')]); body = `<form id="inst-form" class="card p-5 space-y-3 max-w-2xl mb-5"><div class="font-bold text-sm">Your institution</div>
+    <div class="grid sm:grid-cols-2 gap-3"><div><label class="lbl">Name</label><input name="name" data-keep class="inp" value="${esc(inst.name)}" required></div>
+      <div><label class="lbl">Category</label><select name="category" data-keep class="inp">${Object.entries(CATEGORY).map(([k, l]) => `<option value="${k}" ${inst.category === k ? 'selected' : ''}>${l}</option>`).join('')}</select></div></div>
+    <p class="text-[11px] text-slate-500">Institution ID ${esc(inst.instId)}. Each institution's branches, agencies, valuers, bookings and settings are kept separate from every other institution's.</p>
+    <p class="form-err text-xs text-red-400 hidden"></p><button class="btn bg-blue-600 hover:bg-blue-700 py-2 px-6">Save institution</button></form>
+  <div class="card p-5 max-w-2xl mb-5"><div class="font-bold text-sm mb-1">Regional logins</div><p class="text-[11px] text-slate-500 mb-3">Zone, state, district and city offices see the bookings, branches and risk reports for the branches in their area. They cannot change anything.</p>
+    ${table(['Login ID', 'Office', 'Level', 'Area', 'Branches'], regions.map(r => `<tr class="border-t border-slate-800"><td class="font-mono">${esc(r.userId)}</td><td>${esc(r.fullName)}</td><td>${esc(LEVEL[r.level] || r.level)}</td><td>${esc(r.area)}</td><td>${cache.branches.filter(b => String(b[r.level] || '').toLowerCase() === String(r.area).toLowerCase()).length}</td></tr>`).join('') || '<tr><td colspan="5" class="text-center text-slate-500 italic py-4">No regional logins yet.</td></tr>')}</div>
+  <form id="settings-form" class="card p-5 space-y-4 max-w-2xl"><div class="font-bold text-sm">${esc(CATEGORY[inst.category] || 'Bank')} settings</div>
     <div><label class="lbl">Who adds new valuers</label><div class="space-y-1 text-sm"><label class="flex gap-2"><input type="radio" name="approvalMode" value="agency_with_ho_approval" ${s.approvalMode !== 'ho_only' ? 'checked' : ''}> Agencies add valuers, head office approves (maker-checker)</label><label class="flex gap-2"><input type="radio" name="approvalMode" value="ho_only" ${s.approvalMode === 'ho_only' ? 'checked' : ''}> Only head office adds valuers</label></div></div>
     <div class="grid sm:grid-cols-3 gap-3"><div><label class="lbl">Risk flag: max share of a branch's cases per valuer (%)</label><input name="maxValuerSharePct" data-keep type="number" min="1" max="100" class="inp" value="${esc(s.maxValuerSharePct)}"></div><div><label class="lbl">Valuer ID prefix</label><input name="valuerIdPrefix" data-keep class="inp" value="${esc(s.valuerIdPrefix)}"></div><div><label class="lbl">Agency ID prefix</label><input name="agencyIdPrefix" data-keep class="inp" value="${esc(s.agencyIdPrefix)}"></div></div>
     <div class="grid sm:grid-cols-2 gap-3"><div><label class="lbl">Pause a valuer after a decline or cancellation (hours, 0 = no pause)</label><input name="declineCooldownHours" data-keep type="number" min="0" max="168" step="0.5" class="inp" value="${esc(s.declineCooldownHours ?? 24)}"></div>
@@ -1059,12 +1097,17 @@ async function viewOnboarding() {
       <div><label class="lbl">Arrival counts as late after the ETA plus (minutes)</label><input name="lateGraceMins" data-keep type="number" min="0" max="240" class="inp" value="${esc(s.lateGraceMins ?? 10)}"></div>
       <div><label class="lbl">Alert head office before an agency contract ends (days)</label><input name="contractAlertDays" data-keep type="number" min="1" max="365" class="inp" value="${esc(s.contractAlertDays ?? 60)}"></div></div>
     <div><div class="text-[11px] text-slate-400 mb-1">Independent valuers are paid using this grid:</div>${payoutFields(s.independentPayout || {})}</div>
-    <p class="form-err text-xs text-red-400 hidden"></p><button class="btn bg-blue-600 hover:bg-blue-700 py-2.5 px-6">Save settings</button></form>`;
+    <p class="form-err text-xs text-red-400 hidden"></p><button class="btn bg-blue-600 hover:bg-blue-700 py-2.5 px-6">Save settings</button></form>`; }
   $('view').innerHTML = nav + body;
   wireSimpleForm('branch-form', '/branches', fd => { const lat = Number(fd.get('lat')), lng = Number(fd.get('lng')); if (!lat || !lng) throw new Error('Press Locate or enter latitude and longitude.'); const d = Object.fromEntries(fd); delete d.lat; delete d.lng; d.location = { type: 'Point', coordinates: [lng, lat] }; return d; }, r => `${r.branchName} added.`);
   wireSimpleForm('glo-form', '/glos', fd => Object.fromEntries(fd), r => `${r.fullName} (${r.employeeId}) added.`);
   wireSimpleForm('agency-form', '/agencies', async (fd, form) => { const d = Object.fromEntries([...fd.entries()].filter(([k, v]) => typeof v === 'string' && !k.startsWith('payout.'))); d.payout = readPayout(fd); d.agreementDoc = await readFile(form.agreementDoc.files[0], 'Agreement'); d.agreementName = form.agreementDoc.files[0]?.name; return d; }, r => `${r.agencyName} (${r.agencyId}) added.`);
   wireValuerForm(() => refresh());
+  const inf = $('inst-form');
+  if (inf) inf.onsubmit = async e => { e.preventDefault(); const err = inf.querySelector('.form-err'); err.classList.add('hidden');
+    try { const fd = new FormData(inf); const r = await api('/institution', { method: 'PUT', body: { name: fd.get('name'), category: fd.get('category') } });
+      Object.assign(session, { instName: r.name, category: r.category }); try { const saved = JSON.parse(sessionStorage.getItem('bmv_session')); saved.user = session; sessionStorage.setItem('bmv_session', JSON.stringify(saved)); } catch (x) {}
+      $('who-sub').textContent = `${session.id} · ${session.instName} (${CATEGORY[session.category]})`; toast('Saved', `${r.name} is set as a ${r.categoryLabel}.`, 'completed'); showSub('settings'); } catch (ex) { err.textContent = ex.message; err.classList.remove('hidden'); } };
   const sf = $('settings-form');
   if (sf) sf.onsubmit = async e => { e.preventDefault(); const err = sf.querySelector('.form-err'); err.classList.add('hidden'); try { const fd = new FormData(sf); await api('/settings', { method: 'PUT', body: { approvalMode: fd.get('approvalMode'), maxValuerSharePct: fd.get('maxValuerSharePct'), valuerIdPrefix: fd.get('valuerIdPrefix'), agencyIdPrefix: fd.get('agencyIdPrefix'), declineCooldownHours: fd.get('declineCooldownHours'), blockAfterDeclines: fd.get('blockAfterDeclines'), lateGraceMins: fd.get('lateGraceMins'), contractAlertDays: fd.get('contractAlertDays'), independentPayout: readPayout(fd) } }); toast('Saved', 'Settings updated.', 'completed'); refresh(); } catch (ex) { err.textContent = ex.message; err.classList.remove('hidden'); } };
 }
