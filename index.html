@@ -183,7 +183,7 @@ function cleanupMaps() { trackTimers.forEach(clearInterval); trackTimers = []; m
 function makeMap(el, center, zoom = 13) {
   const m = L.map(el).setView(center, zoom);
   L.tileLayer('https://tile.openstreetmap.org/{z}/{x}/{y}.png', { attribution: '&copy; OpenStreetMap contributors', maxZoom: 19 }).addTo(m);
-  maps.push(m); setTimeout(() => m.invalidateSize(), 60);
+  maps.push(m); setTimeout(() => { if (maps.includes(m)) try { m.invalidateSize(); } catch (e) {} }, 60); // the map may already be gone after a quick tab switch
   return m;
 }
 const dot = (color, size = 14) => L.divIcon({ className: '', html: `<div style="width:${size}px;height:${size}px;border-radius:50%;background:${color};border:2px solid #fff;box-shadow:0 0 0 4px ${color}44"></div>`, iconSize: [size, size], iconAnchor: [size / 2, size / 2] });
@@ -725,7 +725,12 @@ const BULK = {
     alias: { id: 'agencyId', name: 'agencyName', agency: 'agencyName', nodalofficer: 'officerName', officer: 'officerName', mobile: 'contactMobile', gstn: 'gstin', mode: 'payoutMode', expiry: 'contractExpiry', contractexpirydate: 'contractExpiry' },
     sample: () => [['', 'Example Assayers', 'Officer Name', '+91 99000 00000', 'agency@example.com', '29ABCDE1234F1Z5', 'ABCDE1234F', 'MG Road, Bengaluru', 'Bengaluru|Mysuru', 'per_case', '400', '', '150', '100', '', '2027-12-31'],
       ['', 'Slab Example Agency', '', '', '', '', '', '', 'Bengaluru', 'slab', '', '', '100', '', '100000:250|500000:450|10000000:750', '31-03-2027']],
-    note: () => 'Leave agencyId blank to auto-generate it. payoutMode is per_case, percent or slab. Write slabs as "loan up to:fee" separated by |, for example 100000:250|500000:450. contractExpiry is YYYY-MM-DD or DD-MM-YYYY. Agencies log in with their ID and the password demo123.' }
+    note: () => 'Leave agencyId blank to auto-generate it. payoutMode is per_case, percent or slab. Write slabs as "loan up to:fee" separated by |, for example 100000:250|500000:450. contractExpiry is YYYY-MM-DD or DD-MM-YYYY. Agencies log in with their ID and the password demo123.' },
+  regions: { label: 'regional logins', one: 'regional login', endpoint: '/bulk/regions', key: 'area',
+    headers: ['userId', 'fullName', 'level', 'area'],
+    alias: { id: 'userId', loginid: 'userId', login: 'userId', name: 'fullName', office: 'fullName', officename: 'fullName', region: 'area' },
+    sample: () => [['', 'North Zone Office', 'zone', 'North'], ['', 'Maharashtra State Office', 'state', 'Maharashtra'], ['', 'Pune District Office', 'district', 'Pune'], ['', 'Mysuru City Office', 'city', 'Mysuru']],
+    note: () => 'level is zone, state, district or city. area is the zone (North, South, East or West), the state or union territory, or the district or city name exactly as on your branches. Leave userId blank to auto-generate it (ZN, ST, DT or CT plus a number). Regional logins use the password demo123.' }
 };
 let bulkKind = 'valuers', bulkRows = [];
 window.downloadTemplate = kind => { const c = BULK[kind]; downloadCsv(`${kind}-upload-template.csv`, c.headers, c.sample()); };
@@ -772,10 +777,21 @@ window.uploadBulk = async kind => {
     if (res.created.length) { await loadDirectory(); }
   } catch (e) { out.innerHTML = `<span class="text-red-300">${esc(e.message)}</span>`; }
 };
+// A valuer shared between lenders: who added them, who else they work for
+function lenderNote(v) {
+  if (!v.lenders || v.lenders.length < 2 || session.role === 'glo' || session.role === 'valuer') return '';
+  const others = v.lenders.filter(l => l.instId !== session.instId);
+  return v.homeLender === false ? `<div class="text-[10px] text-teal-300">Shared · added by ${esc((v.lenders.find(l => l.home) || {}).name || 'another lender')}</div>`
+    : `<div class="text-[10px] text-teal-300">Also works for ${esc(others.map(l => l.name).join(', '))}</div>`;
+}
+window.unlinkValuer = sysId => { const v = cache.valuers.find(x => x.sysId === sysId) || { name: sysId };
+  openModal('Unlink valuer?', `<form class="space-y-3"><p class="text-sm text-slate-300">${esc(v.name)} (${esc(sysId)}) will stop getting requests from your branches. Their past bookings with you stay in your reports. The lender that added them keeps them.</p><p class="form-err text-xs text-red-400 hidden"></p><button type="submit" class="btn w-full bg-red-600 hover:bg-red-700 py-2.5">Unlink</button></form>`,
+    async () => { await api(`/valuers/${encodeURIComponent(sysId)}/unlink`, { method: 'POST' }); toast('Unlinked', `${v.name} no longer works for your branches.`, 'completed'); refresh(); }); };
 window.editMapping = sysId => {
   const v = cache.valuers.find(x => x.sysId === sysId); if (!v) return;
-  openModal(`Where ${v.name} can work`, `<form class="space-y-3"><div><label class="lbl">Branches (leave all unticked to allow any branch in the cities below)</label>${branchChecks(v.branchCodes || [])}</div>
-    <div><label class="lbl">Cities / areas, comma separated</label><input name="cities" class="inp" value="${esc((v.cities || []).join(', '))}"></div>
+  const mine = new Set(cache.branches.map(b => b.branchCode));
+  openModal(`Where ${v.name} can work`, `<form class="space-y-3"><div><label class="lbl">Your branches (leave all unticked to allow any of your branches${v.homeLender === false ? '' : ' in the cities below'})</label>${branchChecks((v.branchCodes || []).filter(c => mine.has(c)))}</div>
+    ${v.homeLender === false ? '<p class="text-[11px] text-slate-500">This valuer was added by another lender. You choose only which of your branches they serve; their cities are set by that lender.</p>' : `<div><label class="lbl">Cities / areas, comma separated</label><input name="cities" class="inp" value="${esc((v.cities || []).join(', '))}"></div>`}
     <p class="form-err text-xs text-red-400 hidden"></p><button type="submit" class="btn w-full bg-blue-600 hover:bg-blue-700 py-2.5">Save mapping</button></form>`,
     async fd => { await api(`/valuers/${encodeURIComponent(sysId)}/mapping`, { method: 'PUT', body: { branchCodes: fd.getAll('branchCodes'), cities: fd.get('cities') } }); refresh(); });
 };
@@ -793,17 +809,18 @@ function valuerStateBadge(v) {
   if (v.approval === 'rejected') return `<span class="pill text-red-300 border-red-500/30" title="${esc(v.rejectReason || '')}">Not approved</span>`;
   return { available: '<span class="pill text-emerald-300 border-emerald-500/30">Available</span>', engaged: '<span class="pill text-yellow-300 border-yellow-500/30">On a job</span>', offline: '<span class="pill text-slate-400 border-slate-600">Offline</span>' }[v.status] || esc(v.status);
 }
-const mappingText = v => v.branchCodes && v.branchCodes.length ? v.branchCodes.map(branchName).join(', ') : v.cities && v.cities.length ? v.cities.join(', ') : 'Any branch';
+const mappingText = v => { const mine = new Set((cache.branches || []).map(b => b.branchCode)); const codes = (v.branchCodes || []).filter(c => session.role === 'valuer' || mine.has(c)); // only the viewer's own branches
+  return codes.length ? codes.map(branchName).join(', ') : v.cities && v.cities.length ? v.cities.join(', ') : 'Any branch'; };
 const docLinks = v => [v.hasKycDoc ? `<button class="underline text-blue-300" onclick="openDoc('valuer','${esc(v.sysId)}','kycDoc','KYC copy: ${esc(v.name)}')">KYC</button>` : '', v.hasAuthorityLetter ? `<button class="underline text-blue-300" onclick="openDoc('valuer','${esc(v.sysId)}','authorityLetter','Authority letter: ${esc(v.name)}')">Letter</button>` : ''].filter(Boolean).join(' · ') || '—';
 function valuerTable(valuers, ratings, manager) {
   const rmap = Object.fromEntries((ratings || []).map(r => [r.sysId, r]));
-  return table(['Valuer', 'Status', 'Serves', 'KYC', 'Face / eKYC', 'Rating', 'Done', 'Late', 'Declines / cancels', ''], valuers.map(v => { const r = rmap[v.sysId] || {}; return `<tr class="border-t border-slate-800"><td><div class="font-semibold">${esc(v.name)}</div><div class="text-[10px] font-mono text-slate-500">${esc(v.sysId)}${manager === 'ho' ? ' · ' + esc(agencyName(v.agencyId)) : ''}</div>${v.previousSysIds && v.previousSysIds.length ? `<div class="text-[10px] text-slate-400">Earlier: ${esc(v.previousSysIds.join(', '))} (${esc((v.previousAgencies || []).map(a => a === 'INDEPENDENT' ? 'Independent' : agencyName(a)).join(', '))})</div>` : ''}${v.movedToSysId ? `<div class="text-[10px] text-slate-400">Now ${esc(v.movedToSysId)}</div>` : ''}</td>
+  return table(['Valuer', 'Status', 'Serves', 'KYC', 'Face / eKYC', 'Rating', 'Done', 'Late', 'Declines / cancels', ''], valuers.map(v => { const r = rmap[v.sysId] || {}; return `<tr class="border-t border-slate-800"><td><div class="font-semibold">${esc(v.name)}</div><div class="text-[10px] font-mono text-slate-500">${esc(v.sysId)}${manager === 'ho' ? ' · ' + esc(v.homeLender === false ? 'works directly for you' : agencyName(v.agencyId)) : ''}</div>${lenderNote(v)}${v.previousSysIds && v.previousSysIds.length ? `<div class="text-[10px] text-slate-400">Earlier: ${esc(v.previousSysIds.join(', '))} (${esc((v.previousAgencies || []).map(a => a === 'INDEPENDENT' ? 'Independent' : agencyName(a)).join(', '))})</div>` : ''}${v.movedToSysId ? `<div class="text-[10px] text-slate-400">Now ${esc(v.movedToSysId)}</div>` : ''}</td>
     <td>${valuerStateBadge(v)}</td><td class="text-[11px]">${esc(mappingText(v))}</td><td class="text-[11px]">${esc(v.kycIdType || '')} ${esc(v.kycIdNumber || '')}<div>${docLinks(v)}</div></td>
     <td class="text-[11px]">${v.hasFace ? '<span class="text-emerald-300">Face ✓</span>' : '<span class="text-slate-500">No face</span>'} · ${v.ekyc && v.ekyc.status !== 'none' ? '<span class="text-emerald-300">eKYC recorded</span>' : '<span class="text-slate-500">No eKYC</span>'}</td>
     <td>${stars(r.avgRating)}</td><td>${r.completed || 0}</td><td class="${r.lateCount ? 'text-amber-300' : ''}">${r.lateCount || 0}${r.noShowCount ? `<div class="text-[10px] text-red-300">${r.noShowCount} no-show</div>` : ''}</td><td>${v.rejectionsCount || 0}${r.cancelledCount ? `<div class="text-[10px] text-slate-400">${r.cancelledCount} cancelled</div>` : ''}</td>
     <td class="text-right whitespace-nowrap">${v.approval === 'approved' || !v.approval ? `<button class="btn bg-slate-800 hover:bg-slate-700" onclick="editMapping('${esc(v.sysId)}')">Mapping</button>` : ''}
-      ${v.active !== false && v.approval !== 'rejected' ? `<button class="btn bg-red-600/20 text-red-300 border border-red-500/30 ml-1" onclick="disengage('${esc(v.sysId)}')">Disengage</button>` : ''}
-      ${v.active === false && manager === 'ho' ? `<button class="btn bg-emerald-600/20 text-emerald-300 border border-emerald-500/30 ml-1" onclick="reengage('${esc(v.sysId)}')">Re-engage</button>` : ''}</td></tr>`; }).join('') || '<tr><td colspan="10" class="text-center text-slate-500 italic py-6">No valuers yet.</td></tr>');
+      ${v.homeLender === false ? `<button class="btn bg-red-600/20 text-red-300 border border-red-500/30 ml-1" onclick="unlinkValuer('${esc(v.sysId)}')">Unlink</button>` : v.active !== false && v.approval !== 'rejected' ? `<button class="btn bg-red-600/20 text-red-300 border border-red-500/30 ml-1" onclick="disengage('${esc(v.sysId)}')">Disengage</button>` : ''}
+      ${v.active === false && manager === 'ho' && v.homeLender !== false ? `<button class="btn bg-emerald-600/20 text-emerald-300 border border-emerald-500/30 ml-1" onclick="reengage('${esc(v.sysId)}')">Re-engage</button>` : ''}</td></tr>`; }).join('') || '<tr><td colspan="10" class="text-center text-slate-500 italic py-6">No valuers yet.</td></tr>');
 }
 
 // ---------- Valuer ----------
@@ -976,7 +993,7 @@ async function viewHoOverview() {
   cache.branches.forEach(b => { const [lng, lat] = b.location.coordinates; branchPts.push([lat, lng]); L.marker([lat, lng], { icon: bankIcon() }).addTo(map).bindTooltip(esc(b.branchName)); });
   const markers = {};
   cache.valuers.filter(v => v.active !== false && v.approval === 'approved').forEach(v => { if (v.lat == null) return; markers[v.sysId] = L.marker([v.lat, v.lng], { icon: dot(STATUS_COLOR[v.status] || '#64748b', 11) }).addTo(map).bindTooltip(`${esc(v.name)} · ${esc(agencyName(v.agencyId))}`); });
-  if (branchPts.length) map.fitBounds(L.latLngBounds(branchPts).pad(0.25)); // open zoomed into the branch city
+  if (branchPts.length) map.fitBounds(L.latLngBounds(branchPts).pad(0.25), { animate: false }); // open zoomed into the branch city
   const enRoute = all.filter(b => b.status === 'accepted');
   const tick = () => enRoute.forEach(async b => { const t = await api(`/bookings/${b.bookingId}/track`).catch(() => null); const mk = markers[b.valuerSysId]; if (t && mk) { mk.setLatLng([t.valuer.lat, t.valuer.lng]); mk.setIcon(dot('#22d3ee', 14)); } });
   if (enRoute.length) { tick(); trackTimers.push(setInterval(tick, 3000)); }
@@ -1019,6 +1036,12 @@ async function viewCompliance() {
   </div>`;
 }
 
+window.regionAreaInput = sel => { const lv = sel.value, box = $('region-area'); const lab = `<label class="lbl">${LEVEL[lv]} *</label>`;
+  box.innerHTML = lv === 'zone' ? lab + `<select name="area" data-keep class="inp">${cache.geo.zones.map(z => `<option>${z}</option>`).join('')}</select>`
+    : lv === 'state' ? lab + `<select name="area" data-keep class="inp">${Object.keys(cache.geo.zoneOfState).sort().map(n => `<option>${esc(n)}</option>`).join('')}</select>`
+    : lab + `<input name="area" data-keep class="inp" required list="dl-${lv}" placeholder="${lv === 'city' ? 'Bengaluru' : 'Bengaluru Urban'}">`; };
+window.removeRegion = id => openModal('Remove regional login?', `<form class="space-y-3"><p class="text-sm text-slate-300">${esc(id)} will no longer be able to log in. Nothing else changes.</p><p class="form-err text-xs text-red-400 hidden"></p><button type="submit" class="btn w-full bg-red-600 hover:bg-red-700 py-2.5">Remove login</button></form>`,
+  async () => { await api(`/regions/${encodeURIComponent(id)}`, { method: 'DELETE' }); toast('Removed', `${id} removed.`, 'completed'); refresh(); });
 window.zoneForState = sel => { sel.form.zone.value = (cache.geo && cache.geo.zoneOfState[sel.value]) || ''; };
 // ---------- Regional office: branches in the area ----------
 async function viewRegionBranches() {
@@ -1046,7 +1069,7 @@ function wireSimpleForm(id, path, build, done) {
 }
 async function viewOnboarding() {
   const pending = cache.valuers.filter(v => v.approval === 'pending');
-  const subs = [['branches', 'Branches'], ['glos', 'GLOs'], ['agencies', 'Agencies'], ['valuers', 'Valuers'], ['approvals', `Approvals${pending.length ? ` (${pending.length})` : ''}`], ['bulk', 'Bulk upload'], ['settings', 'Settings']];
+  const subs = [['branches', 'Branches'], ['glos', 'GLOs'], ['agencies', 'Agencies'], ['valuers', 'Valuers'], ['regions', 'Regional logins'], ['approvals', `Approvals${pending.length ? ` (${pending.length})` : ''}`], ['bulk', 'Bulk upload'], ['settings', 'Settings']];
   const nav = `<div class="flex flex-wrap gap-1 bg-slate-950 p-1 rounded-xl border border-slate-800 text-xs mb-5 w-fit">${subs.map(([k, l]) => `<button class="btn ${hoSub === k ? 'tab-on' : 'text-slate-400 hover:text-white'} ${k === 'approvals' && pending.length ? 'text-amber-300' : ''}" onclick="showSub('${k}')">${l}</button>`).join('')}</div>`;
   const s = cache.settings;
   let body = '';
@@ -1075,20 +1098,36 @@ async function viewOnboarding() {
       <div class="text-[10px] text-slate-400">GSTIN ${esc(a.gstin || '—')} · PAN ${esc(a.pan || '—')} · ${esc(a.officerName || '')} ${esc(a.contactMobile || '')}</div><div class="text-[10px] text-slate-400">Serves: ${esc((a.cities || []).join(', ') || 'Any')} · ${cache.valuers.filter(v => v.agencyId === a.agencyId).length} valuers</div>
       <div class="text-[10px]">${contractBadge(a)} · <button class="underline text-blue-300" onclick="renewContract('${esc(a.agencyId)}')">${a.contractExpiry ? 'Renew' : 'Set date'}</button></div>
       <div class="text-[10px] text-slate-400">${esc(describePayout(a.payout))} · <button class="underline" onclick="editPayout('${esc(a.agencyId)}')">Edit payout grid</button>${a.hasAgreement ? ` · <button class="underline text-blue-300" onclick="openDoc('agency','${esc(a.agencyId)}','agreementDoc','Agreement: ${esc(a.agencyName)}')">Agreement</button>` : ''}</div></div>`))}</div>`;
-  if (hoSub === 'valuers') { const ratings = await api('/ratings'); body = `<div class="card p-5 mb-5"><div class="font-bold text-sm mb-3">All valuers</div>${valuerTable(cache.valuers, ratings, 'ho')}</div><div class="card p-5 max-w-3xl"><div class="font-bold text-sm mb-3">Add a valuer</div>${valuerForm(false)}</div>`; }
+  if (hoSub === 'valuers') { const ratings = await api('/ratings'); body = `<div class="card p-5 mb-5"><div class="font-bold text-sm mb-3">All valuers</div>${valuerTable(cache.valuers, ratings, 'ho')}</div>
+    <div class="grid lg:grid-cols-2 gap-5 items-start"><div class="card p-5"><div class="font-bold text-sm mb-3">Add a valuer</div>${valuerForm(false)}</div>
+    <form id="link-form" class="card p-5 space-y-2.5"><div class="font-bold text-sm">Link a valuer from another lender</div><p class="text-[11px] text-slate-400">For a valuer who already works for another bank, NBFC or co-operative bank on BookMyValuer. They keep one login and get requests from both. Give at least two of the three details below, as the valuer registered them.</p>
+      <div class="grid sm:grid-cols-3 gap-2.5">${f('sysId', 'Valuer ID', 'VAL016')}${f('contactMobile', 'Mobile', '+91 97400 30016')}${f('kycIdNumber', 'KYC ID number', 'ABCDE1234F')}</div>
+      <div><label class="lbl">Your branches they will serve (none ticked = any of your branches in their cities)</label>${branchChecks([])}</div>
+      <p class="text-[11px] text-slate-500">The lender that added them still approves or disengages them. With you they work directly, paid by your independent-valuer payout grid (Settings).</p>
+      <p class="form-err text-xs text-red-400 hidden"></p><button class="btn w-full bg-teal-600 hover:bg-teal-700 py-2.5">Link valuer</button></form></div>`; }
+  if (hoSub === 'regions') { const regions = await api('/regions'); const count = r => cache.branches.filter(b => String(b[r.level] || '').toLowerCase() === String(r.area).toLowerCase()).length;
+    const opts = k => [...new Set(cache.branches.map(b => b[k]).filter(Boolean))].map(x => `<option value="${esc(x)}">`).join('');
+    body = `<div class="grid lg:grid-cols-2 gap-5 items-start"><form id="region-form" class="card p-5 space-y-2.5"><div class="font-bold text-sm">Add a regional login</div>
+      <p class="text-[11px] text-slate-400">A zone, state, district or city office sees overview, bookings, risk and branches for the branches in its area, and cannot change anything.</p>
+      <div class="grid sm:grid-cols-2 gap-2.5"><div><label class="lbl">Level *</label><select name="level" data-keep class="inp" onchange="regionAreaInput(this)"><option value="zone">Zone</option><option value="state">State</option><option value="district">District</option><option value="city">City</option></select></div>
+        <div id="region-area"><label class="lbl">Zone *</label><select name="area" data-keep class="inp">${cache.geo.zones.map(z => `<option>${z}</option>`).join('')}</select></div>
+        ${f('userId', 'Login ID (leave blank to auto-generate)', 'ZN002')}${f('fullName', 'Office name (optional)', 'North Zone Office')}</div>
+      <datalist id="dl-district">${opts('district')}</datalist><datalist id="dl-city">${opts('city')}</datalist>
+      <p class="form-err text-xs text-red-400 hidden"></p><button class="btn w-full bg-blue-600 hover:bg-blue-700 py-2.5">Add regional login</button><p class="text-[11px] text-slate-500">Logs in as "Regional" with the password <span class="font-mono">demo123</span>. For many at once, use Bulk upload, Regional logins.</p></form>
+      <div class="card p-5"><div class="font-bold text-sm mb-3">Regional logins (${regions.length})</div>${table(['Login ID', 'Office', 'Level', 'Area', 'Branches', ''], regions.map(r => `<tr class="border-t border-slate-800"><td class="font-mono">${esc(r.userId)}</td><td>${esc(r.fullName)}</td><td>${esc(LEVEL[r.level] || r.level)}</td><td>${esc(r.area)}</td><td class="${count(r) ? '' : 'text-amber-300'}">${count(r)}</td><td class="text-right"><button class="btn bg-red-600/20 text-red-300 border border-red-500/30" onclick="removeRegion('${esc(r.userId)}')">Remove</button></td></tr>`).join('') || '<tr><td colspan="6" class="text-center text-slate-500 italic py-4">No regional logins yet.</td></tr>')}
+      <p class="text-[11px] text-slate-500 mt-3">Branches is the number of your branches tagged with that area. 0 means no branch is tagged with it yet.</p></div></div>`; }
   if (hoSub === 'approvals') body = `<div class="card p-5"><div class="font-bold text-sm mb-1">Valuers waiting for approval</div><p class="text-xs text-slate-400 mb-4">Added by agencies. Check the KYC copy and authority letter, then approve or reject.</p>
     <div class="space-y-3">${pending.map(v => `<div class="p-3 rounded-lg bg-slate-950 border border-amber-500/30 flex flex-wrap justify-between gap-3"><div class="text-xs space-y-1"><div class="font-semibold text-sm">${esc(v.name)} <span class="font-mono text-slate-500">${esc(v.sysId)}</span></div>
       <div class="text-slate-400">${esc(agencyName(v.agencyId))} · ${esc(v.contactMobile || '')} · added by ${esc(v.addedBy || '')}</div><div class="text-slate-400">KYC: ${esc(v.kycIdType || '')} ${esc(v.kycIdNumber || '')} · ${docLinks(v)}</div><div class="text-slate-400">Base: ${esc(v.baseAddress || `${v.lat}, ${v.lng}`)} · Serves: ${esc(mappingText(v))}</div></div>
       <div class="flex gap-2 items-start"><button class="btn bg-emerald-600 hover:bg-emerald-700" onclick="approveValuer('${esc(v.sysId)}')">Approve</button><button class="btn bg-red-600/20 text-red-300 border border-red-500/30" onclick="rejectValuer('${esc(v.sysId)}')">Reject</button></div></div>`).join('') || '<p class="text-slate-500 italic text-sm">Nothing waiting. New valuers added by agencies appear here.</p>'}</div></div>`;
-  if (hoSub === 'bulk') body = `<div class="flex flex-wrap gap-1 bg-slate-950 p-1 rounded-xl border border-slate-800 text-xs mb-4 w-fit">${[['branches', 'Branches'], ['glos', 'GLOs'], ['agencies', 'Agencies'], ['valuers', 'Valuers']].map(([k, l]) => `<button data-bulk="${k}" class="btn ${bulkKind === k ? 'tab-on' : 'text-slate-400 hover:text-white'}" onclick="showBulk('${k}')">${l}</button>`).join('')}</div>
-    <p class="text-xs text-slate-500 mb-4">Upload in this order: branches, then GLOs (they need a branch), then agencies, then valuers (they can name an agency and branches).</p><div class="max-w-5xl">${bulkCard(bulkKind)}</div>`;
+  if (hoSub === 'bulk') body = `<div class="flex flex-wrap gap-1 bg-slate-950 p-1 rounded-xl border border-slate-800 text-xs mb-4 w-fit">${[['branches', 'Branches'], ['glos', 'GLOs'], ['agencies', 'Agencies'], ['valuers', 'Valuers'], ['regions', 'Regional logins']].map(([k, l]) => `<button data-bulk="${k}" class="btn ${bulkKind === k ? 'tab-on' : 'text-slate-400 hover:text-white'}" onclick="showBulk('${k}')">${l}</button>`).join('')}</div>
+    <p class="text-xs text-slate-500 mb-4">Upload in this order: branches, then GLOs (they need a branch), then agencies, then valuers (they can name an agency and branches). Regional logins can be uploaded any time; they see the branches whose zone, state, district or city matches.</p><div class="max-w-5xl">${bulkCard(bulkKind)}</div>`;
   if (hoSub === 'settings') { const [inst, regions] = await Promise.all([api('/institution'), api('/regions')]); body = `<form id="inst-form" class="card p-5 space-y-3 max-w-2xl mb-5"><div class="font-bold text-sm">Your institution</div>
     <div class="grid sm:grid-cols-2 gap-3"><div><label class="lbl">Name</label><input name="name" data-keep class="inp" value="${esc(inst.name)}" required></div>
       <div><label class="lbl">Category</label><select name="category" data-keep class="inp">${Object.entries(CATEGORY).map(([k, l]) => `<option value="${k}" ${inst.category === k ? 'selected' : ''}>${l}</option>`).join('')}</select></div></div>
     <p class="text-[11px] text-slate-500">Institution ID ${esc(inst.instId)}. Each institution's branches, agencies, valuers, bookings and settings are kept separate from every other institution's.</p>
     <p class="form-err text-xs text-red-400 hidden"></p><button class="btn bg-blue-600 hover:bg-blue-700 py-2 px-6">Save institution</button></form>
-  <div class="card p-5 max-w-2xl mb-5"><div class="font-bold text-sm mb-1">Regional logins</div><p class="text-[11px] text-slate-500 mb-3">Zone, state, district and city offices see the bookings, branches and risk reports for the branches in their area. They cannot change anything.</p>
-    ${table(['Login ID', 'Office', 'Level', 'Area', 'Branches'], regions.map(r => `<tr class="border-t border-slate-800"><td class="font-mono">${esc(r.userId)}</td><td>${esc(r.fullName)}</td><td>${esc(LEVEL[r.level] || r.level)}</td><td>${esc(r.area)}</td><td>${cache.branches.filter(b => String(b[r.level] || '').toLowerCase() === String(r.area).toLowerCase()).length}</td></tr>`).join('') || '<tr><td colspan="5" class="text-center text-slate-500 italic py-4">No regional logins yet.</td></tr>')}</div>
+  <div class="card p-4 max-w-2xl mb-5 text-xs text-slate-400">${regions.length} regional logins. Add or remove them under <button class="underline text-blue-300" onclick="showSub('regions')">Regional logins</button>.</div>
   <form id="settings-form" class="card p-5 space-y-4 max-w-2xl"><div class="font-bold text-sm">${esc(CATEGORY[inst.category] || 'Bank')} settings</div>
     <div><label class="lbl">Who adds new valuers</label><div class="space-y-1 text-sm"><label class="flex gap-2"><input type="radio" name="approvalMode" value="agency_with_ho_approval" ${s.approvalMode !== 'ho_only' ? 'checked' : ''}> Agencies add valuers, head office approves (maker-checker)</label><label class="flex gap-2"><input type="radio" name="approvalMode" value="ho_only" ${s.approvalMode === 'ho_only' ? 'checked' : ''}> Only head office adds valuers</label></div></div>
     <div class="grid sm:grid-cols-3 gap-3"><div><label class="lbl">Risk flag: max share of a branch's cases per valuer (%)</label><input name="maxValuerSharePct" data-keep type="number" min="1" max="100" class="inp" value="${esc(s.maxValuerSharePct)}"></div><div><label class="lbl">Valuer ID prefix</label><input name="valuerIdPrefix" data-keep class="inp" value="${esc(s.valuerIdPrefix)}"></div><div><label class="lbl">Agency ID prefix</label><input name="agencyIdPrefix" data-keep class="inp" value="${esc(s.agencyIdPrefix)}"></div></div>
@@ -1103,6 +1142,8 @@ async function viewOnboarding() {
   wireSimpleForm('glo-form', '/glos', fd => Object.fromEntries(fd), r => `${r.fullName} (${r.employeeId}) added.`);
   wireSimpleForm('agency-form', '/agencies', async (fd, form) => { const d = Object.fromEntries([...fd.entries()].filter(([k, v]) => typeof v === 'string' && !k.startsWith('payout.'))); d.payout = readPayout(fd); d.agreementDoc = await readFile(form.agreementDoc.files[0], 'Agreement'); d.agreementName = form.agreementDoc.files[0]?.name; return d; }, r => `${r.agencyName} (${r.agencyId}) added.`);
   wireValuerForm(() => refresh());
+  wireSimpleForm('link-form', '/valuers/link', fd => ({ sysId: fd.get('sysId'), contactMobile: fd.get('contactMobile'), kycIdNumber: fd.get('kycIdNumber'), branchCodes: fd.getAll('branchCodes') }), r => `${r.name} (${r.sysId}) now also works for your branches.`);
+  wireSimpleForm('region-form', '/regions', fd => Object.fromEntries(fd), r => `${r.fullName} (${r.userId}) added.`);
   const inf = $('inst-form');
   if (inf) inf.onsubmit = async e => { e.preventDefault(); const err = inf.querySelector('.form-err'); err.classList.add('hidden');
     try { const fd = new FormData(inf); const r = await api('/institution', { method: 'PUT', body: { name: fd.get('name'), category: fd.get('category') } });
