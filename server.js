@@ -1,4 +1,4 @@
-// BookMyValuer API + web app server (v10: several lenders - banks, NBFCs, co-operative banks - regional offices, valuers shared between lenders)
+// BookMyValuer API + web app server (v11: auction reconciliation; several lenders - banks, NBFCs, co-operative banks - regional offices, valuers shared between lenders)
 // Roles: ho (head office), region (zone / state / district / city office, read-only), glo (gold loan officer), valuer, agency
 // Every record belongs to one institution (instId). Each institution sees only its own branches, agencies, valuers and bookings.
 const express = require('express');
@@ -68,7 +68,10 @@ const settingsSchema = new mongoose.Schema({
   declineCooldownHours: { type: Number, default: 24 }, // a valuer who declines or cancels is paused for new requests this long
   blockAfterDeclines: { type: Number, default: 3 }, // declines/cancellations before a valuer is blocked for that branch
   lateGraceMins: { type: Number, default: 10 }, // arrival counts as late when this many minutes past the promised ETA
-  contractAlertDays: { type: Number, default: 60 } // warn head office this many days before an agency contract expires
+  contractAlertDays: { type: Number, default: 60 }, // warn head office this many days before an agency contract expires
+  auctionWeightTolPct: { type: Number, default: 2 }, // auction: flag when the net weight found is this % below the valued net weight
+  auctionPurityTolPts: { type: Number, default: 3 }, // auction: flag when the purity found is this many points (%) below the valued karat
+  auctionValueTolPct: { type: Number, default: 20 } // auction: flag when the auction amount is this % below the valuation
 }, { collection: 'Settings' });
 const Settings = mongoose.model('Settings', settingsSchema);
 
@@ -234,9 +237,22 @@ const bookingSchema = new mongoose.Schema({
   faceAttempts: { type: Number, default: 0 },
   checkinDistanceM: Number,
   timestamp: { type: Date, default: Date.now },
+  auction: { type: Object, default: undefined }, // set when an auction file matched this case: { batchId, date, amount, netWeightG, purityPct, flags, ... }
   sample: Boolean // generated demo history
 }, { collection: 'Booking' });
 const Booking = mongoose.model('Booking', bookingSchema);
+
+// One uploaded auction file and the report built from it
+const auctionBatchSchema = new mongoose.Schema({
+  batchId: { type: String, unique: true, required: true },
+  instId: String,
+  fileName: String,
+  uploadedBy: String,
+  uploadedAt: { type: Date, default: Date.now },
+  summary: Object,
+  rows: { type: Array, default: [] }
+}, { collection: 'AuctionBatch' });
+const AuctionBatch = mongoose.model('AuctionBatch', auctionBatchSchema);
 
 const eventSchema = new mongoose.Schema({
   audience: [String], // e.g. "glo:GLO101", "valuer:VAL001", "agency:AG01", "ho"
@@ -537,6 +553,9 @@ app.put('/api/settings', auth('ho'), wrap(async (req, res) => {
   setNum('blockAfterDeclines', 'Declines before blocking', 1, 50);
   setNum('lateGraceMins', 'Late arrival grace (minutes)', 0, 240);
   setNum('contractAlertDays', 'Contract alert (days)', 1, 365);
+  setNum('auctionWeightTolPct', 'Auction weight tolerance (%)', 0, 50);
+  setNum('auctionPurityTolPts', 'Auction purity tolerance (points)', 0, 50);
+  setNum('auctionValueTolPct', 'Auction value tolerance (%)', 0, 90);
   await s.save();
   res.json(s);
 }));
@@ -1133,6 +1152,109 @@ app.get('/api/billing', auth('ho', 'agency'), wrap(async (req, res) => {
   res.json({ from, to, rows, summary: Object.values(summary) });
 }));
 
+// ---------- Auction reconciliation: match an auction file to the cases in BookMyValuer ----------
+const cleanKey = v => String(v ?? '').toUpperCase().replace(/[^A-Z0-9]/g, '');
+const round = (n, d = 2) => n == null || !isFinite(n) ? null : Math.round(n * 10 ** d) / 10 ** d;
+// Purity as a % of pure gold: 0.83 -> 83, "22K" -> 91.67, 91.6 -> 91.6
+function purityPct(v) {
+  if (v == null || v === '') return null;
+  const t = String(v).trim(), n = num(t);
+  if (!isFinite(n) || n <= 0) return null;
+  if (/k|kt|karat|carat|ct/i.test(t) || (n > 1 && n <= 24)) return round(n / 24 * 100);
+  return round(n <= 1 ? n * 100 : n);
+}
+function auctionRow(r) {
+  const n = k => { const x = num(r[k]); return r[k] === '' || r[k] == null || !isFinite(x) ? null : x; };
+  let date = str(r.auctionDate);
+  if (/^\d{5}(\.\d+)?$/.test(date)) date = new Date(Date.UTC(1899, 11, 30) + Math.floor(Number(date)) * 86400000).toISOString().slice(0, 10); // Excel date number
+  else try { const d = dateField(date, 'Auction date'); if (d) date = new Date(d.getTime() + IST_MS).toISOString().slice(0, 10); } catch (e) {} // keep what was typed if it is not a date
+  return { row: r._row, refId: str(r.refId), lan: str(r.lan) || str(r.applNo), auctionDate: date, amount: n('auctionAmount'),
+    grossWeightG: n('grossWeightG'), stoneWeightG: n('stoneWeightG'), netWeightG: n('netWeightG'), purityPct: purityPct(r.purity != null && r.purity !== '' ? r.purity : r.karat),
+    receivable: n('totalReceivable'), lot: str(r.lot), buyer: str(r.buyer), remarks: str(r.remarks), fileCustomer: str(r.customerName), fileBranch: str(r.branch) };
+}
+async function buildAuctionReport(rows, user) {
+  const inst = instOf(user), s = await getSettings(inst);
+  const bookings = await Booking.find({ instId: inst }).select('-checkinPhoto').lean();
+  const byRef = {}, byLan = {};
+  bookings.forEach(b => { if (b.refId) byRef[cleanKey(b.refId)] = b; if (b.lan) (byLan[cleanKey(b.lan)] = byLan[cleanKey(b.lan)] || []).push(b); });
+  const [branches, glos, valuers, agencies] = await Promise.all([Branch.find({ instId: inst }).lean(), GloUser.find({ instId: inst }).lean(), Valuer.find({ instIds: inst }).lean(), Agency.find({}).lean()]);
+  const nameOf = (list, k, v) => Object.fromEntries(list.map(x => [x[k], x[v]]));
+  const bName = nameOf(branches, 'branchCode', 'branchName'), gName = nameOf(glos, 'employeeId', 'fullName'), vName = nameOf(valuers, 'sysId', 'name'), aName = nameOf(agencies, 'agencyId', 'agencyName');
+  const seen = {}, out = [];
+  for (const raw of rows) {
+    const a = auctionRow(raw);
+    const flags = [];
+    let b = a.refId && byRef[cleanKey(a.refId)];
+    let candidates = 0;
+    if (!b && a.lan) {
+      const list = byLan[cleanKey(a.lan)] || [];
+      candidates = list.length;
+      b = list.sort((x, y) => (y.status === 'closed_disbursed') - (x.status === 'closed_disbursed') || new Date(y.closedAt || y.requestedAt) - new Date(x.closedAt || x.requestedAt))[0];
+    }
+    if (a.amount == null) flags.push('no_amount');
+    if (!b) { out.push({ ...a, match: 'not_found', flags: ['not_found', ...flags] }); continue; }
+    if (candidates > 1) flags.push('multiple');
+    if (seen[b.bookingId]) flags.push('duplicate_in_file');
+    seen[b.bookingId] = true;
+    if (b.status !== 'closed_disbursed') flags.push('not_disbursed');
+    const valPurity = b.karat ? round(b.karat / 24 * 100) : null;
+    const netDiff = a.netWeightG != null && b.netWeightG ? round(a.netWeightG - b.netWeightG, 3) : null;
+    const netDiffPct = netDiff != null ? round(netDiff / b.netWeightG * 100, 1) : null;
+    const purityDiff = a.purityPct != null && valPurity != null ? round(a.purityPct - valPurity, 1) : null;
+    const vsValuation = a.amount != null && b.valuationAmount ? a.amount - b.valuationAmount : null;
+    const vsValuationPct = vsValuation != null ? round(vsValuation / b.valuationAmount * 100, 1) : null;
+    if (netDiffPct != null && netDiffPct < -(s.auctionWeightTolPct ?? 2)) flags.push('weight_short');
+    if (purityDiff != null && purityDiff < -(s.auctionPurityTolPts ?? 3)) flags.push('purity_low');
+    if (vsValuationPct != null && vsValuationPct < -(s.auctionValueTolPct ?? 20)) flags.push('value_low');
+    if (a.receivable != null && a.amount != null && a.amount < a.receivable) flags.push('shortfall');
+    const days = /^\d{4}-\d{2}-\d{2}$/.test(a.auctionDate) && b.valuedAt ? Math.round((new Date(a.auctionDate + 'T12:00:00+05:30') - new Date(b.valuedAt)) / 86400000) : null;
+    out.push({ ...a, match: 'matched', flags, bookingId: b.bookingId, sysRefId: b.refId, sysLan: b.lan, status: b.status, customerName: b.customerName,
+      branchCode: b.branchCode, branchName: bName[b.branchCode] || b.branchCode, gloId: b.gloId, gloName: gName[b.gloId] || b.gloId,
+      valuerSysId: b.valuerSysId, valuerName: vName[b.valuerSysId] || b.valuerSysId, agencyId: b.agencyId || null, agencyName: b.agencyId ? aName[b.agencyId] || b.agencyId : 'Independent',
+      requestedAt: b.requestedAt, valuedAt: b.valuedAt, closedAt: b.closedAt, itemCount: b.itemCount, valGrossWeightG: b.grossWeightG, valStoneWeightG: b.stoneWeightG, valNetWeightG: b.netWeightG,
+      karat: b.karat, valPurityPct: valPurity, valuationAmount: b.valuationAmount, loanAmount: b.loanAmount, rating: b.rating, pickedRank: b.pickedRank, faceMatch: b.faceDistance != null ? Math.max(0, Math.round((1 - b.faceDistance) * 100)) : null,
+      netDiffG: netDiff, netDiffPct, purityDiffPts: purityDiff, vsValuation, vsValuationPct, vsLoan: a.amount != null && b.loanAmount ? a.amount - b.loanAmount : null,
+      shortfall: a.receivable != null && a.amount != null ? a.receivable - a.amount : null, daysValuedToAuction: isFinite(days) ? days : null });
+  }
+  const m = out.filter(r => r.match === 'matched'), sum = k => m.reduce((t, r) => t + (r[k] || 0), 0), has = f => out.filter(r => r.flags.includes(f)).length;
+  const byValuer = {};
+  m.forEach(r => { const x = byValuer[r.valuerSysId] = byValuer[r.valuerSysId] || { sysId: r.valuerSysId, name: r.valuerName, agencyName: r.agencyName, cases: 0, weightShort: 0, purityLow: 0, valueLow: 0, valuation: 0, auction: 0 };
+    x.cases++; x.weightShort += r.flags.includes('weight_short'); x.purityLow += r.flags.includes('purity_low'); x.valueLow += r.flags.includes('value_low'); x.valuation += r.valuationAmount || 0; x.auction += r.amount || 0; });
+  const summary = { rows: out.length, matched: m.length, notFound: has('not_found'), notDisbursed: has('not_disbursed'), weightShort: has('weight_short'), purityLow: has('purity_low'), valueLow: has('value_low'), shortfallCases: has('shortfall'),
+    flagged: m.filter(r => r.flags.some(f => ['weight_short', 'purity_low'].includes(f))).length,
+    valuationTotal: sum('valuationAmount'), loanTotal: sum('loanAmount'), auctionTotal: m.reduce((t, r) => t + (r.amount || 0), 0), receivableTotal: m.reduce((t, r) => t + (r.receivable || 0), 0), shortfallTotal: m.reduce((t, r) => t + Math.max(0, r.shortfall || 0), 0),
+    tolerances: { weightPct: s.auctionWeightTolPct ?? 2, purityPts: s.auctionPurityTolPts ?? 3, valuePct: s.auctionValueTolPct ?? 20 },
+    byValuer: Object.values(byValuer).map(x => ({ ...x, flags: x.weightShort + x.purityLow })).sort((p, q) => q.flags - p.flags || q.cases - p.cases) };
+  return { rows: out, summary };
+}
+const auctionMark = (batchId, r) => ({ batchId, date: r.auctionDate, amount: r.amount, grossWeightG: r.grossWeightG, netWeightG: r.netWeightG, purityPct: r.purityPct, receivable: r.receivable, lot: r.lot, flags: r.flags });
+app.post('/api/auctions', auth('ho'), wrap(async (req, res) => {
+  const rows = (Array.isArray(req.body.rows) ? req.body.rows : []).slice(0, 5000).filter(r => r && (str(r.refId) || str(r.lan) || str(r.applNo)));
+  if (!rows.length) throw new HttpError(400, 'No rows with a reference ID or LAN were found in the file.');
+  const report = await buildAuctionReport(rows, req.user);
+  const batch = await AuctionBatch.create({ batchId: 'AUC-' + Date.now().toString(36).toUpperCase(), instId: instOf(req.user), fileName: str(req.body.fileName).slice(0, 120) || 'auction file', uploadedBy: `${req.user.name} (${req.user.id})`, ...report });
+  // remember the auction result on each matched case (shown in the case details)
+  for (const r of report.rows.filter(x => x.match === 'matched')) await Booking.updateOne({ bookingId: r.bookingId }, { auction: auctionMark(batch.batchId, r) });
+  res.status(201).json(batch);
+}));
+app.get('/api/auctions', auth('ho'), wrap(async (req, res) => res.json((await AuctionBatch.find(inInst(req.user)).select('-rows').sort({ uploadedAt: -1 }).lean()))));
+app.get('/api/auctions/:id', auth('ho'), wrap(async (req, res) => {
+  const b = await AuctionBatch.findOne({ batchId: req.params.id, ...inInst(req.user) }).lean();
+  if (!b) throw new HttpError(404, 'Auction report not found.');
+  res.json(b);
+}));
+app.delete('/api/auctions/:id', auth('ho'), wrap(async (req, res) => {
+  const b = await AuctionBatch.findOne({ batchId: req.params.id, ...inInst(req.user) });
+  if (!b) throw new HttpError(404, 'Auction report not found.');
+  const cleared = (await Booking.find({ 'auction.batchId': b.batchId, ...inInst(req.user) }).select('bookingId').lean()).map(x => x.bookingId);
+  await Booking.updateMany({ 'auction.batchId': b.batchId, ...inInst(req.user) }, { $unset: { auction: 1 } });
+  await AuctionBatch.deleteMany({ batchId: b.batchId });
+  // a case may also be in an older report: show that one again
+  const older = await AuctionBatch.find(inInst(req.user)).sort({ uploadedAt: -1 }).lean();
+  for (const id of cleared) { for (const ob of older) { const r = (ob.rows || []).find(x => x.bookingId === id && x.match === 'matched'); if (r) { await Booking.updateOne({ bookingId: id }, { auction: auctionMark(ob.batchId, r) }); break; } } }
+  res.json({ ok: true });
+}));
+
 // ---------- Notifications (popups) ----------
 app.get('/api/events', auth(), wrap(async (req, res) => {
   const u = req.user;
@@ -1201,7 +1323,7 @@ async function linkDemoShared(instId) {
 }
 
 async function seedDemo() {
-  await Promise.all([Institution, Branch, GloUser, Agency, Valuer, HoUser, RegionUser, Booking, EventLog, Settings].map(m => m.deleteMany({})));
+  await Promise.all([Institution, Branch, GloUser, Agency, Valuer, HoUser, RegionUser, Booking, EventLog, Settings, AuctionBatch].map(m => m.deleteMany({})));
   await ensureInstitutions();
   await getSettings(DEFAULT_INST);
   const pw = () => hashPassword(DEFAULT_PASSWORD);
