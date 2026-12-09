@@ -2,7 +2,11 @@
 <html lang="en">
 <head>
 <meta charset="UTF-8">
-<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover">
+<meta name="theme-color" content="#0f172a">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
 <title>BookMyValuer</title>
 <script src="https://cdn.tailwindcss.com"></script>
 <script src="https://unpkg.com/lucide@latest"></script>
@@ -26,6 +30,37 @@
   .leaflet-tile-pane { filter: invert(1) hue-rotate(180deg) brightness(.85) contrast(.9); } /* dark look for standard OSM tiles */
   .leaflet-tooltip { background: #0f172a; color: #e2e8f0; border: 1px solid #334155; font-size: 11px; }
   .leaflet-tooltip-top:before { border-top-color: #334155; }
+  #nav { scrollbar-width: none; } #nav::-webkit-scrollbar { display: none; }
+  /* ---------- Phones (v14) ---------- */
+  @media (max-width: 767px) {
+    html, body { overflow-x: hidden; }
+    .inp, select.inp, textarea.inp { font-size: 16px; padding: 10px 12px; } /* 16px stops iPhones zooming into fields */
+    .btn { min-height: 38px; padding: 9px 12px; font-size: 13px; }
+    .card { border-radius: 12px; }
+    #app header { padding: 8px 12px; gap: 8px; padding-top: max(8px, env(safe-area-inset-top)); }
+    #nav { order: 3; width: 100%; flex-wrap: nowrap; overflow-x: auto; -webkit-overflow-scrolling: touch; }
+    #nav button { flex: 0 0 auto; white-space: nowrap; }
+    #who-sub { display: none; }
+    #who-name { max-width: 38vw; }
+    .hide-phone { display: none !important; }
+    #view { padding: 12px; padding-bottom: max(16px, env(safe-area-inset-bottom)); }
+    #toasts { top: auto; bottom: 12px; left: 12px; right: 12px; width: auto; max-width: none; }
+    #modal { padding: 0; align-items: flex-end; }
+    #modal-card { max-width: 100% !important; width: 100%; max-height: 92vh; border-radius: 16px 16px 0 0; padding: 16px; padding-bottom: max(16px, env(safe-area-inset-bottom)); }
+    #modal-card iframe { height: 62vh; }
+    /* tables become stacked cards: each cell shows its column name */
+    table.rt thead { display: none; }
+    table.rt, table.rt tbody, table.rt tfoot, table.rt tr, table.rt td { display: block; width: 100%; }
+    table.rt tr { border: 1px solid #1e293b !important; border-radius: 12px; margin-bottom: 10px; padding: 6px 10px; background: #0b1220; }
+    table.rt td { display: flex; justify-content: space-between; align-items: flex-start; gap: 12px; padding: 5px 0; text-align: right; border: 0 !important; }
+    table.rt td > * { text-align: right; }
+    table.rt td > .rtv { min-width: 0; flex: 1 1 auto; }
+    table.rt td::before { content: attr(data-label); color: #94a3b8; font-size: 10px; text-transform: uppercase; letter-spacing: .05em; text-align: left; flex: 0 0 38%; padding-top: 2px; }
+    table.rt td:not([data-label])::before, table.rt td[data-label=""]::before { display: none; }
+    table.rt td:not([data-label]), table.rt td[data-label=""] { justify-content: flex-end; flex-wrap: wrap; }
+    table.rt td[colspan] { justify-content: center; text-align: center; }
+    .leaflet-control-attribution { font-size: 8px; }
+  }
 </style>
 </head>
 <body class="bg-slate-950 text-slate-100 min-h-screen">
@@ -39,7 +74,7 @@
     </div>
     <div>
       <span class="lbl">Log in as</span>
-      <div id="role-picker" class="grid grid-cols-5 gap-1 bg-slate-950 p-1 rounded-xl border border-slate-800 text-xs"></div>
+      <div id="role-picker" class="grid grid-cols-3 sm:grid-cols-5 gap-1 bg-slate-950 p-1 rounded-xl border border-slate-800 text-xs"></div>
     </div>
     <form id="login-form" class="space-y-3">
       <div><label class="lbl" id="login-id-label">Employee ID</label><input id="login-id" class="inp" autocomplete="username" required></div>
@@ -70,14 +105,14 @@
   <header class="bg-slate-900 border-b border-slate-800 px-4 md:px-6 py-3 flex flex-wrap items-center justify-between gap-3 sticky top-0 z-40">
     <div class="flex items-center gap-2">
       <span class="p-1.5 bg-blue-500/10 rounded-lg border border-blue-500/30 text-blue-400"><i data-lucide="shield-check" class="w-4 h-4"></i></span>
-      <span class="font-bold">BookMyValuer</span>
+      <span class="font-bold hidden sm:inline">BookMyValuer</span><span class="font-bold sm:hidden">BMV</span>
       <span id="role-badge" class="pill"></span>
     </div>
     <nav id="nav" class="flex flex-wrap gap-1 bg-slate-950 p-1 rounded-xl border border-slate-800 text-xs"></nav>
     <div class="flex items-center gap-3 text-xs">
-      <button id="ratings-btn" class="btn bg-amber-500/10 text-amber-300 border border-amber-500/30 hover:bg-amber-500/20 hidden flex items-center gap-1"><i data-lucide="star" class="w-3.5 h-3.5"></i> Valuer ratings</button>
-      <div class="text-right"><div id="who-name" class="font-semibold"></div><div id="who-sub" class="text-slate-400 text-[11px]"></div></div>
-      <button id="logout-btn" class="btn bg-slate-800 hover:bg-slate-700 flex items-center gap-1"><i data-lucide="log-out" class="w-3.5 h-3.5"></i> Log out</button>
+      <button id="ratings-btn" class="btn bg-amber-500/10 text-amber-300 border border-amber-500/30 hover:bg-amber-500/20 hidden flex items-center gap-1" aria-label="Valuer ratings"><i data-lucide="star" class="w-3.5 h-3.5"></i><span class="hide-phone">Valuer ratings</span></button>
+      <div class="text-right min-w-0"><div id="who-name" class="font-semibold truncate"></div><div id="who-sub" class="text-slate-400 text-[11px]"></div></div>
+      <button id="logout-btn" class="btn bg-slate-800 hover:bg-slate-700 flex items-center gap-1" aria-label="Log out"><i data-lucide="log-out" class="w-3.5 h-3.5"></i><span class="hide-phone">Log out</span></button>
     </div>
   </header>
   <main id="view" class="p-4 md:p-6 max-w-7xl mx-auto"></main>
@@ -114,7 +149,8 @@ const STATUS = {
   cancelled_by_valuer: ['Cancelled by valuer', 'text-red-300 border-red-500/30 bg-red-500/10'],
   cancelled_by_glo: ['Cancelled by branch', 'text-slate-400 border-slate-600 bg-slate-500/10'],
   completed: ['Valuation completed', 'text-emerald-300 border-emerald-500/30 bg-emerald-500/10'],
-  rejected: ['Declined by valuer', 'text-red-300 border-red-500/30 bg-red-500/10']
+  rejected: ['Declined by valuer', 'text-red-300 border-red-500/30 bg-red-500/10'],
+  unassigned: ['No valuer accepted', 'text-red-300 border-red-500/30 bg-red-500/10']
 };
 const EVENT_ICON = { requested: ['bell-ring', 'text-amber-300'], sent: ['send', 'text-blue-300'], accepted: ['check-circle', 'text-emerald-300'], rejected: ['x-circle', 'text-red-300'], completed: ['badge-check', 'text-emerald-300'], rated: ['star', 'text-amber-300'], arrived: ['scan-face', 'text-purple-300'], face_failed: ['shield-alert', 'text-red-300'], started: ['play-circle', 'text-yellow-300'], closed: ['circle-check-big', 'text-emerald-300'], approval: ['user-check', 'text-amber-300'], approved: ['user-check', 'text-emerald-300'], disengaged: ['user-x', 'text-red-300'], cancelled: ['ban', 'text-red-300'], late: ['clock-alert', 'text-amber-300'] };
 const ACTIVE = ['requested', 'accepted', 'arrived', 'in_progress'];
@@ -444,10 +480,14 @@ function renderNav() {
   $('nav').innerHTML = tabs.map(([k, label, icon]) => `<button data-tab="${k}" class="btn flex items-center gap-1.5 ${k === currentTab ? 'tab-on' : 'text-slate-400'} hover:text-white"><i data-lucide="${icon}" class="w-3.5 h-3.5"></i>${label}</button>`).join('');
   $('nav').querySelectorAll('button').forEach(b => b.onclick = () => showTab(b.dataset.tab));
   icons();
+  scrollNavToActive();
 }
+// Phones: keep the open tab visible in the scrolling tab strip
+function scrollNavToActive() { const b = $('nav').querySelector('.tab-on'); if (b && $('nav').scrollWidth > $('nav').clientWidth) $('nav').scrollTo({ left: b.offsetLeft - ($('nav').clientWidth - b.offsetWidth) / 2, behavior: 'smooth' }); }
 async function showTab(tab) {
   currentTab = tab;
   $('nav').querySelectorAll('button').forEach(b => { const on = b.dataset.tab === tab; b.classList.toggle('tab-on', on); b.classList.toggle('text-slate-400', !on); });
+  scrollNavToActive();
   await refresh();
 }
 async function loadDirectory() {
@@ -495,6 +535,25 @@ function bookingRows(list, cols, actions) {
   if (!list.length) return `<tr><td colspan="${cols.length + (actions ? 1 : 0)}" class="text-center text-slate-500 italic py-8">No bookings in this period.</td></tr>`;
   return list.map(b => `<tr class="border-t border-slate-800 hover:bg-slate-800/30">${cols.map(c => `<td>${c(b)}</td>`).join('')}${actions ? `<td class="text-right whitespace-nowrap">${actions(b)}</td>` : ''}</tr>`).join('');
 }
+// Phones: give each table cell its column name so tables can stack as cards (CSS above)
+function labelTables(root) {
+  root.querySelectorAll('table').forEach(t => {
+    const hs = [...t.querySelectorAll('thead th')].map(th => th.textContent.trim());
+    if (!hs.length) return;
+    t.classList.add('rt');
+    t.querySelectorAll('tbody tr, tfoot tr').forEach(tr => { let i = 0; [...tr.children].forEach(td => {
+      if (!td.hasAttribute('data-label') && !td.hasAttribute('colspan')) {
+        td.setAttribute('data-label', hs[i] || '');
+        // keep the cell's own layout: its contents go in one box beside the label
+        if (hs[i] && td.childNodes.length > 1) { const w = document.createElement('div'); w.className = 'rtv'; while (td.firstChild) w.appendChild(td.firstChild); td.appendChild(w); }
+      }
+      i += Number(td.getAttribute('colspan') || 1); }); });
+  });
+}
+let labelTimer;
+const labelSoon = () => { clearTimeout(labelTimer); labelTimer = setTimeout(() => { labelTables(document.getElementById('view')); labelTables(document.getElementById('modal-body')); }, 30); };
+new MutationObserver(labelSoon).observe(document.getElementById('view'), { childList: true, subtree: true });
+new MutationObserver(labelSoon).observe(document.getElementById('modal-body'), { childList: true, subtree: true });
 function table(headers, rows) {
   return `<div class="overflow-x-auto"><table class="w-full text-left text-xs"><thead><tr class="text-[10px] uppercase tracking-wider text-slate-400">${headers.map(h => `<th>${h}</th>`).join('')}</tr></thead><tbody>${rows}</tbody></table></div>`;
 }
@@ -503,7 +562,7 @@ const C = {
   lan: b => `<span class="font-mono">${esc(b.lan || '—')}</span><div class="text-[10px] font-mono text-slate-500">${esc(b.refId || '')}</div>${b.customerName ? `<div class="text-[10px] text-slate-400">${esc(b.customerName)}</div>` : ''}${b.auction ? `<div class="text-[10px] ${(b.auction.flags || []).some(f => ['weight_short', 'purity_low'].includes(f)) ? 'text-red-300' : 'text-amber-300'}">Auctioned${b.auction.date ? ' ' + esc(b.auction.date) : ''}${b.auction.amount != null ? ' · ' + inr(b.auction.amount) : ''}</div>` : ''}`,
   branch: b => esc(branchName(b.branchCode)),
   glo: b => `${esc(b.gloName || b.gloId)}<div class="text-[10px] font-mono text-slate-500">${esc(b.gloId)}</div>`,
-  valuer: b => `${esc(valuerName(b.valuerSysId))}<div class="text-[10px] text-slate-500">${esc(agencyName(b.agencyId))}</div>`,
+  valuer: b => !b.valuerSysId && b.dispatchMode === 'quick' ? `<span class="text-slate-400">${b.status === 'requested' ? `Finding a valuer (round ${esc(b.dispatchWave || 1)})` : 'Quick request'}</span>` : `${esc(valuerName(b.valuerSysId))}<div class="text-[10px] text-slate-500">${esc(agencyName(b.agencyId))}</div>`,
   goods: b => b.netWeightG != null ? `${esc(b.itemCount)} item${b.itemCount === 1 ? '' : 's'} · <span class="font-semibold">${esc(b.netWeightG)} g net</span>${b.karat ? ` · ${esc(b.karat)}K` : ''}<div class="text-[10px] text-slate-500">Gross ${esc(b.grossWeightG)} g · Stone ${esc(b.stoneWeightG)} g</div>${b.preciousStones && b.preciousStones.length ? `<div class="text-[10px] text-fuchsia-300">${esc(stonesText(b))}</div>` : ''}` : '—',
   status: b => pill(b.status) + (b.status === 'accepted' && b.etaMins ? `<div class="text-[10px] text-slate-500 mt-1">ETA ${esc(b.etaMins)} min</div>` : '')
     + (b.lateByMins > ((cache.settings && cache.settings.lateGraceMins) || 0) ? `<div class="text-[10px] text-amber-300 mt-1">Arrived ${esc(b.lateByMins)} min late</div>` : '')
@@ -553,14 +612,18 @@ function stat(label, value, sub = '') { return `<div class="card p-4"><div class
 
 // ---------- GLO ----------
 let pendingRepeat = null; // { refId, lan } when the customer came back for a fresh valuation
+const dispatchPref = () => { try { return localStorage.getItem('bmv_dispatch') || 'quick'; } catch (e) { return 'quick'; } };
+window.setDispatch = mode => { try { localStorage.setItem('bmv_dispatch', mode); } catch (e) {} refresh(); };
 async function viewBook() {
   const lan = $('bk-lan')?.value || (pendingRepeat ? pendingRepeat.lan : '') || '';
+  const quick = dispatchPref() === 'quick';
   const m = await api('/matches');
   const rows = m.valuers.map(v => {
     const ok = v.status === 'available' && !v.blacklisted;
     const st = v.blacklisted ? '<span class="pill text-red-300 border-red-500/30">Blocked for branch</span>' : v.status === 'available' ? '<span class="pill text-emerald-300 border-emerald-500/30">Available</span>' : v.status === 'engaged' ? '<span class="pill text-yellow-300 border-yellow-500/30">On a job</span>' : '<span class="pill text-slate-400 border-slate-600">Offline</span>';
-    return `<tr class="border-t border-slate-800 hover:bg-slate-800/30"><td><div class="font-semibold">${esc(v.name)}</div><div class="text-[10px] font-mono text-slate-500">${esc(v.sysId)}</div></td><td>${esc(agencyName(v.agencyId))}</td><td class="font-mono text-blue-300">${v.distanceKm.toFixed(2)} km</td><td>${stars(v.avgRating)}</td><td>${st}</td><td class="text-right"><button class="btn bg-blue-600 hover:bg-blue-700" ${ok ? '' : 'disabled'} onclick="requestValuer('${esc(v.sysId)}')">Request</button></td></tr>`;
+    return `<tr class="border-t border-slate-800 hover:bg-slate-800/30"><td><div class="font-semibold">${esc(v.name)}</div><div class="text-[10px] font-mono text-slate-500">${esc(v.sysId)}</div></td><td>${esc(agencyName(v.agencyId))}</td><td class="font-mono text-blue-300">${v.distanceKm.toFixed(2)} km</td><td>${stars(v.avgRating)}</td><td>${st}</td><td class="text-right">${quick ? '' : `<button class="btn bg-blue-600 hover:bg-blue-700" ${ok ? '' : 'disabled'} onclick="requestValuer('${esc(v.sysId)}')">Request</button>`}</td></tr>`;
   }).join('');
+  const nAvail = m.valuers.filter(v => v.status === 'available' && !v.blacklisted).length, size = (cache.settings && cache.settings.dispatchWaveSize) || 5, secs = (cache.settings && cache.settings.dispatchWaveSecs) || 60;
   $('view').innerHTML = `
   <div class="grid lg:grid-cols-3 gap-5">
     <div class="card p-5 space-y-4 h-fit">
@@ -568,6 +631,11 @@ async function viewBook() {
       ${pendingRepeat ? `<div class="text-xs bg-amber-500/10 border border-amber-500/30 text-amber-200 rounded-lg p-3">Repeat valuation for ${esc(pendingRepeat.refId)}. <button class="underline" onclick="cancelRepeat()">Cancel</button></div>` : ''}
       <div><label class="lbl">Loan account number (LAN), optional now</label><input id="bk-lan" data-keep class="inp font-mono" placeholder="e.g. GL2026001234" value="${esc(lan)}"></div>
       <div><label class="lbl">Customer name (optional)</label><input id="bk-cust" data-keep class="inp" placeholder="Leave blank if your policy does not allow it" value="${esc($('bk-cust')?.value || '')}"></div>
+      <div><div class="lbl">How to find a valuer</div><div class="grid grid-cols-2 gap-1 p-1 rounded-lg bg-slate-900 border border-slate-800" role="radiogroup">
+        <button type="button" role="radio" aria-checked="${quick}" class="btn py-2 ${quick ? 'bg-blue-600 text-white' : 'text-slate-400'}" onclick="setDispatch('quick')">Quick: nearest ${size}</button>
+        <button type="button" role="radio" aria-checked="${!quick}" class="btn py-2 ${!quick ? 'bg-blue-600 text-white' : 'text-slate-400'}" onclick="setDispatch('pick')">Pick a valuer</button></div>
+        <p class="text-[11px] text-slate-400 mt-1">${quick ? `One tap sends the request to the ${size} nearest available valuers; the first to accept gets it. If nobody accepts in ${secs} seconds, it goes to the next ${size}, and so on.` : 'Choose one valuer from the list and send the request to them only.'}</p></div>
+      ${quick ? `<button id="quick-send" class="btn w-full bg-blue-600 hover:bg-blue-700 py-3 text-base flex items-center justify-center gap-2" ${nAvail ? '' : 'disabled'} onclick="quickRequest()"><i data-lucide="radar" class="w-5 h-5"></i> Send to the nearest ${Math.min(size, nAvail) || size} valuers</button>${nAvail ? '' : '<p class="text-xs text-red-300">No valuers are available near your branch right now.</p>'}` : ''}
       <p class="text-[11px] text-slate-500">You can add the LAN now or when you close the case; it is required at closure. A reference ID is created for every request. A valuer who declines or cancels is paused for new requests for ${esc(m.declineCooldownHours ?? 24)} hours${m.hiddenAfterRejection ? ` (${m.hiddenAfterRejection} paused now)` : ''}.</p>
     </div>
     <div class="card p-5 lg:col-span-2">
@@ -584,6 +652,14 @@ async function viewBook() {
   map.fitBounds(L.latLngBounds(pts.slice(0, 9)).pad(0.15));
 }
 window.cancelRepeat = () => { pendingRepeat = null; refresh(); };
+window.quickRequest = async () => {
+  const btn = $('quick-send'); if (btn) btn.disabled = true;
+  try {
+    await api('/bookings', { method: 'POST', body: { mode: 'quick', lan: $('bk-lan').value.trim(), customerName: $('bk-cust').value.trim(), repeatOf: pendingRepeat ? pendingRepeat.refId : undefined } });
+    $('bk-lan').value = ''; $('bk-cust').value = ''; pendingRepeat = null;
+    await poll(); showTab('bookings');
+  } catch (err) { toast('Could not send request', err.message, 'rejected'); if (btn) btn.disabled = false; }
+};
 window.requestValuer = async sysId => {
   const lan = $('bk-lan').value.trim();
   try {
@@ -608,9 +684,14 @@ async function viewGloBookings() {
   </div>`).join('');
   const closeCards = toClose.map(b => `<div class="card p-4 space-y-2 border-orange-500/40"><div class="flex justify-between items-start gap-2"><div><div class="text-[11px] text-slate-400 font-mono">${esc(b.refId)}${b.lan ? ' · LAN ' + esc(b.lan) : ''}</div><div class="font-bold">${esc(valuerName(b.valuerSysId))} · ${inr(b.valuationAmount)}</div><div class="text-[11px] text-slate-500">${C.goods(b)}</div></div>${pill(b.status)}</div>
     <div class="flex gap-2">${deskOn() ? (b.loanId ? `<button class="btn flex-1 bg-amber-500 hover:bg-amber-600 text-slate-950" onclick="loanOtp('${esc(b.loanId)}')">Loan: borrower OTP</button>` : `<button class="btn flex-1 bg-amber-500 hover:bg-amber-600 text-slate-950" onclick="openLoanDesk('${esc(b.bookingId)}')">Make gold loan</button>`) : ''}${b.loanId && deskOn() ? '' : `<button class="btn flex-1 bg-orange-500 hover:bg-orange-600 text-slate-950" onclick="closeCase('${esc(b.bookingId)}')">Close case</button>`}${!b.rating ? `<button class="btn bg-amber-500/20 text-amber-200 border border-amber-500/30" onclick="rateBooking('${esc(b.bookingId)}')">Rate valuer</button>` : ''}</div></div>`).join('');
-  const waitingCards = waiting.map(b => `<div class="card p-4 flex flex-wrap justify-between items-center gap-3 border-blue-500/40"><div><div class="text-[11px] text-slate-400 font-mono">${esc(b.refId)}${b.lan ? ' · LAN ' + esc(b.lan) : ''}</div><div class="font-semibold">${esc(valuerName(b.valuerSysId))} has not answered yet</div><div class="text-[11px] text-slate-500">Sent ${time(b.requestedAt)}</div></div>
+  const secs = (cache.settings && cache.settings.dispatchWaveSecs) || 60;
+  const waitingCards = waiting.map(b => `<div class="card p-4 flex flex-wrap justify-between items-center gap-3 border-blue-500/40"><div><div class="text-[11px] text-slate-400 font-mono">${esc(b.refId)}${b.lan ? ' · LAN ' + esc(b.lan) : ''}</div>${!b.valuerSysId && b.dispatchMode === 'quick'
+      ? `<div class="font-semibold flex items-center gap-2"><span class="relative flex h-2.5 w-2.5"><span class="animate-ping absolute inline-flex h-full w-full rounded-full bg-blue-400 opacity-75"></span><span class="relative inline-flex rounded-full h-2.5 w-2.5 bg-blue-500"></span></span>Finding a valuer · round ${esc(b.dispatchWave || 1)}</div><div class="text-[11px] text-slate-400">Offered to ${esc(b.offeredCount)} valuer${b.offeredCount === 1 ? '' : 's'}; the first to accept gets it. Next round in <span data-until="${new Date(new Date(b.waveStartedAt).getTime() + secs * 1000).toISOString()}">${secs}</span> s.</div>`
+      : `<div class="font-semibold">${esc(valuerName(b.valuerSysId))} has not answered yet</div>`}<div class="text-[11px] text-slate-500">Sent ${time(b.requestedAt)}</div></div>
     <button class="btn bg-slate-800 hover:bg-red-600/30 text-red-300 border border-red-500/30" onclick="cancelBooking('${esc(b.bookingId)}', '${esc(b.refId || '')}')">Cancel request</button></div>`).join('');
-  $('view').innerHTML = (waiting.length ? `<h2 class="font-bold mb-3">Waiting for the valuer</h2><div class="grid md:grid-cols-2 gap-4 mb-6">${waitingCards}</div>` : '') + (live.length ? `<h2 class="font-bold mb-3">Live tracking</h2><div class="grid md:grid-cols-2 gap-4 mb-6">${liveCards}</div>` : '') +
+  const unassigned = list.filter(b => b.status === 'unassigned' && Date.now() - new Date(b.dispatchEndedAt || b.requestedAt).getTime() < 3600000);
+  const unCards = unassigned.map(b => `<div class="card p-4 flex flex-wrap justify-between items-center gap-3 border-red-500/40"><div><div class="text-[11px] text-slate-400 font-mono">${esc(b.refId)}</div><div class="font-semibold">No valuer accepted after ${esc(b.dispatchWave)} round${b.dispatchWave === 1 ? '' : 's'}</div><div class="text-[11px] text-slate-500">Sent ${time(b.requestedAt)}</div></div><button class="btn bg-blue-600 hover:bg-blue-700" onclick="bookAgain('${esc(b.refId)}', '${esc(b.lan || '')}')">Try again</button></div>`).join('');
+  $('view').innerHTML = (unassigned.length ? `<div class="grid md:grid-cols-2 gap-4 mb-6">${unCards}</div>` : '') + (waiting.length ? `<h2 class="font-bold mb-3">Waiting for a valuer</h2><div class="grid md:grid-cols-2 gap-4 mb-6">${waitingCards}</div>` : '') + (live.length ? `<h2 class="font-bold mb-3">Live tracking</h2><div class="grid md:grid-cols-2 gap-4 mb-6">${liveCards}</div>` : '') +
     (toClose.length ? `<h2 class="font-bold mb-3">Valued, waiting for you to close</h2><div class="grid md:grid-cols-2 gap-4 mb-6">${closeCards}</div>` : '') +
     `<div class="card p-5"><h2 class="font-bold mb-3">Bookings at ${esc(session.branchName)}</h2>${dateFilterBar(shown, list.length, `bookings-${session.branchCode}-${ymd(new Date())}.csv`)}${table(['Booking', 'LAN · Ref ID', 'Valuer', 'Items & weight', 'Status', 'Valuation', 'Loan', 'Rating', ''],
     bookingRows(shown, [C.id, C.lan, C.valuer, C.goods, C.status, C.value, C.loan, C.rating], b => [
@@ -620,7 +701,7 @@ async function viewGloBookings() {
       b.status === 'closed_disbursed' && b.loanId && deskOn() ? `<button class="btn bg-slate-800 hover:bg-slate-700 mr-1" onclick="loanAccount('${esc(b.loanId)}')">Gold loan</button>` : '',
       (['valued', ...CLOSED, 'completed'].includes(b.status) || (b.status === 'cancelled_by_glo' && b.noShow)) && !b.rating ? `<button class="btn bg-amber-500 hover:bg-amber-600 text-slate-950 ml-1" onclick="rateBooking('${esc(b.bookingId)}')">Rate</button>` : '',
       ['requested', 'accepted', 'arrived'].includes(b.status) ? `<button class="btn bg-slate-800 text-red-300 ml-1" onclick="cancelBooking('${esc(b.bookingId)}', '${esc(b.refId || '')}')">Cancel</button>` : '',
-      ['closed_not_interested', 'rejected', ...CANCELLED].includes(b.status) ? `<button class="btn bg-slate-800 hover:bg-slate-700 ml-1" onclick="bookAgain('${esc(b.refId)}', '${esc(b.lan || '')}')">Book again</button>` : ''
+      ['closed_not_interested', 'rejected', 'unassigned', ...CANCELLED].includes(b.status) ? `<button class="btn bg-slate-800 hover:bg-slate-700 ml-1" onclick="bookAgain('${esc(b.refId)}', '${esc(b.lan || '')}')">Book again</button>` : ''
     ].join('')))}</div>`;
   live.forEach(b => trackBooking(b.bookingId, 'gmap-' + b.bookingId, 'ginfo-' + b.bookingId));
 }
@@ -884,11 +965,12 @@ async function viewValuerRequests() {
   valuerOpen = open;
   const cards = open.map(b => `<div class="card p-4 space-y-3 ${b.status === 'requested' ? 'border-amber-500/50' : b.status === 'accepted' ? 'border-cyan-500/40' : 'border-yellow-500/40'}">
     <div class="flex justify-between items-start"><div><div class="text-[11px] text-slate-400">${esc(b.bookingId)} · ${time(b.requestedAt)}</div><div class="font-bold text-lg">${esc(branchName(b.branchCode))}</div></div>${pill(b.status)}</div>
+    ${b.isOffer ? '<div class="text-xs rounded-lg border border-amber-500/40 bg-amber-500/10 text-amber-100 p-2">Sent to several valuers: the first to accept gets it. Passing has no penalty.</div>' : ''}
     <div class="grid grid-cols-2 gap-x-3 gap-y-3 text-xs"><div><div class="lbl">Lender</div><div class="font-semibold">${esc(b.bankName || '—')}</div></div><div><div class="lbl">GLO</div><div class="font-semibold">${esc(b.gloName || b.gloId)}</div></div>
       <div><div class="lbl">LAN · Ref ID</div><div class="font-mono">${esc(b.lan || '—')}</div><div class="font-mono text-[10px] text-slate-500">${esc(b.refId || '—')}</div></div><div><div class="lbl">Distance</div>${b.distanceKm ?? '—'} km</div></div>
     ${b.status === 'requested' ? `<div class="grid grid-cols-2 gap-2"><div><label class="lbl" for="eta-${esc(b.bookingId)}">ETA (min)</label><input id="eta-${esc(b.bookingId)}" data-keep type="number" min="1" class="inp" value="${Math.max(5, Math.round((b.distanceKm || 1) * 4))}"></div>
         <div><label class="lbl" for="trk-${esc(b.bookingId)}">Location sharing</label><select id="trk-${esc(b.bookingId)}" data-keep class="inp"><option value="simulated">Demo drive (60 s)</option><option value="gps">My phone's GPS</option></select></div></div>
-        <div class="flex gap-2"><button class="btn flex-1 bg-emerald-600 hover:bg-emerald-700 py-2.5" onclick="acceptReq('${esc(b.bookingId)}')">Accept</button><button class="btn flex-1 bg-red-600/80 hover:bg-red-600 py-2.5" onclick="rejectReq('${esc(b.bookingId)}')">Decline</button></div>`
+        <div class="flex gap-2"><button class="btn flex-1 bg-emerald-600 hover:bg-emerald-700 py-2.5" onclick="acceptReq('${esc(b.bookingId)}')">Accept</button><button class="btn flex-1 bg-red-600/80 hover:bg-red-600 py-2.5" onclick="rejectReq('${esc(b.bookingId)}')">${b.isOffer ? 'Pass' : 'Decline'}</button></div>`
       : b.status === 'accepted' ? `<div id="vmap-${esc(b.bookingId)}" class="h-48 rounded-lg overflow-hidden"></div><div id="vinfo-${esc(b.bookingId)}" class="text-xs text-slate-300">Loading location…</div>
         <button class="btn w-full bg-purple-600 hover:bg-purple-700 py-2.5 flex items-center justify-center gap-2" onclick="checkinReq('${esc(b.bookingId)}')"><i data-lucide="scan-face" class="w-4 h-4"></i> Check in with face verification</button>
         <button class="btn w-full bg-slate-800 text-red-300 border border-red-500/30" onclick="cancelBooking('${esc(b.bookingId)}', '${esc(b.refId || '')}')">I can't make it · cancel</button>`
@@ -899,7 +981,9 @@ async function viewValuerRequests() {
   open.filter(b => b.status === 'accepted').forEach(b => trackBooking(b.bookingId, 'vmap-' + b.bookingId, 'vinfo-' + b.bookingId));
   shareGps(open.some(b => b.status === 'accepted' && b.trackingMode === 'gps'));
 }
-window.acceptReq = async id => { try { await api(`/bookings/${id}/accept`, { method: 'POST', body: { etaMins: $('eta-' + id)?.value, trackingMode: $('trk-' + id)?.value } }); refresh(); } catch (e) { toast('Could not accept', e.message, 'rejected'); } };
+window.acceptReq = async id => { try { await api(`/bookings/${id}/accept`, { method: 'POST', body: { etaMins: $('eta-' + id)?.value, trackingMode: $('trk-' + id)?.value } }); refresh(); } catch (e) { toast('Could not accept', e.message, 'rejected'); refresh(); } };
+// Countdowns (quick request rounds): any element with data-until shows the seconds left
+setInterval(() => document.querySelectorAll('[data-until]').forEach(el => { const s = Math.max(0, Math.round((new Date(el.dataset.until) - Date.now()) / 1000)); el.textContent = s; }), 1000);
 window.rejectReq = async id => { try { await api(`/bookings/${id}/reject`, { method: 'POST' }); refresh(); } catch (e) { toast('Could not decline', e.message, 'rejected'); } };
 window.completeReq = id => {
   const b = valuerOpen.find(x => x.bookingId === id) || {};
@@ -1708,7 +1792,9 @@ async function viewOnboarding() {
     <div class="grid sm:grid-cols-2 gap-3"><div><label class="lbl">Pause a valuer after a decline or cancellation (hours, 0 = no pause)</label><input name="declineCooldownHours" data-keep type="number" min="0" max="168" step="0.5" class="inp" value="${esc(s.declineCooldownHours ?? 24)}"></div>
       <div><label class="lbl">Block a valuer for a branch after this many declines</label><input name="blockAfterDeclines" data-keep type="number" min="1" max="50" class="inp" value="${esc(s.blockAfterDeclines ?? 3)}"></div>
       <div><label class="lbl">Arrival counts as late after the ETA plus (minutes)</label><input name="lateGraceMins" data-keep type="number" min="0" max="240" class="inp" value="${esc(s.lateGraceMins ?? 10)}"></div>
-      <div><label class="lbl">Alert head office before an agency contract ends (days)</label><input name="contractAlertDays" data-keep type="number" min="1" max="365" class="inp" value="${esc(s.contractAlertDays ?? 60)}"></div></div>
+      <div><label class="lbl">Alert head office before an agency contract ends (days)</label><input name="contractAlertDays" data-keep type="number" min="1" max="365" class="inp" value="${esc(s.contractAlertDays ?? 60)}"></div>
+      <div><label class="lbl">Quick request: valuers per round</label><input name="dispatchWaveSize" data-keep type="number" min="1" max="20" class="inp" value="${esc(s.dispatchWaveSize ?? 5)}"></div>
+      <div><label class="lbl">Quick request: seconds before the next round</label><input name="dispatchWaveSecs" data-keep type="number" min="15" max="600" class="inp" value="${esc(s.dispatchWaveSecs ?? 60)}"></div></div>
     <div><div class="text-[11px] text-slate-400 mb-1">Auction reconciliation: flag a case when the auction finds</div><div class="grid sm:grid-cols-3 gap-3">
       <div><label class="lbl">Net weight lower than valued by more than (%)</label><input name="auctionWeightTolPct" data-keep type="number" min="0" max="50" step="0.1" class="inp" value="${esc(s.auctionWeightTolPct ?? 2)}"></div>
       <div><label class="lbl">Purity lower than the valued karat by more than (% points)</label><input name="auctionPurityTolPts" data-keep type="number" min="0" max="50" step="0.1" class="inp" value="${esc(s.auctionPurityTolPts ?? 3)}"></div>
@@ -1727,7 +1813,7 @@ async function viewOnboarding() {
       <div><label class="lbl">API key header name (optional)</label><input name="feedHeaderName" data-keep class="inp font-mono text-xs" value="${esc((s.goldRateFeed || {}).headerName || '')}" placeholder="e.g. X-Api-Key"></div>
       <div><label class="lbl">API key</label><input name="feedHeaderValue" data-keep type="password" autocomplete="off" class="inp font-mono text-xs" value="${esc((s.goldRateFeed || {}).headerValue || '')}"></div></div>
       <p class="text-[10px] text-slate-500">The rate is fetched once a day when the first loan is made. If the feed fails, the latest rate is used and you can type today's rate on the Gold loans tab.</p></div>
-    <div><div class="text-[11px] text-slate-400 mb-1">Loan to value (RBI 2025 directions: 85% up to ₹2.5 lakh, 80% up to ₹5 lakh, 75% above; for bullet loans the interest to maturity counts)</div><div class="grid grid-cols-5 gap-2">
+    <div><div class="text-[11px] text-slate-400 mb-1">Loan to value (RBI 2025 directions: 85% up to ₹2.5 lakh, 80% up to ₹5 lakh, 75% above; for bullet loans the interest to maturity counts)</div><div class="grid grid-cols-2 sm:grid-cols-5 gap-2">
       <div><label class="lbl">Up to (₹)</label><input name="ltvUpTo1" data-keep type="number" class="inp" value="${esc(s.ltvUpTo1 ?? 250000)}"></div><div><label class="lbl">LTV %</label><input name="ltvPct1" data-keep type="number" step="0.5" class="inp" value="${esc(s.ltvPct1 ?? 85)}"></div>
       <div><label class="lbl">Up to (₹)</label><input name="ltvUpTo2" data-keep type="number" class="inp" value="${esc(s.ltvUpTo2 ?? 500000)}"></div><div><label class="lbl">LTV %</label><input name="ltvPct2" data-keep type="number" step="0.5" class="inp" value="${esc(s.ltvPct2 ?? 80)}"></div>
       <div><label class="lbl">Above: LTV %</label><input name="ltvPct3" data-keep type="number" step="0.5" class="inp" value="${esc(s.ltvPct3 ?? 75)}"></div></div></div>
@@ -1757,7 +1843,7 @@ async function viewOnboarding() {
       if (fd.get('feedUrl') || fd.get('goldRateSource') === 'feed') body.goldRateFeed = { url: fd.get('feedUrl'), path: fd.get('feedPath'), unit: fd.get('feedUnit'), purity: fd.get('feedPurity'), headerName: fd.get('feedHeaderName'), headerValue: fd.get('feedHeaderValue') };
       const r = await api('/settings', { method: 'PUT', body }); cache.settings = r; renderNav(); toast('Saved', `Gold loan desk ${r.loanDeskOn ? 'switched on' : 'switched off'}.`, 'completed'); refresh(); } catch (ex) { err.textContent = ex.message; err.classList.remove('hidden'); } };
   const sf = $('settings-form');
-  if (sf) sf.onsubmit = async e => { e.preventDefault(); const err = sf.querySelector('.form-err'); err.classList.add('hidden'); try { const fd = new FormData(sf); await api('/settings', { method: 'PUT', body: { approvalMode: fd.get('approvalMode'), maxValuerSharePct: fd.get('maxValuerSharePct'), valuerIdPrefix: fd.get('valuerIdPrefix'), agencyIdPrefix: fd.get('agencyIdPrefix'), declineCooldownHours: fd.get('declineCooldownHours'), blockAfterDeclines: fd.get('blockAfterDeclines'), lateGraceMins: fd.get('lateGraceMins'), contractAlertDays: fd.get('contractAlertDays'), auctionWeightTolPct: fd.get('auctionWeightTolPct'), auctionPurityTolPts: fd.get('auctionPurityTolPts'), auctionValueTolPct: fd.get('auctionValueTolPct'), independentPayout: readPayout(fd) } }); toast('Saved', 'Settings updated.', 'completed'); refresh(); } catch (ex) { err.textContent = ex.message; err.classList.remove('hidden'); } };
+  if (sf) sf.onsubmit = async e => { e.preventDefault(); const err = sf.querySelector('.form-err'); err.classList.add('hidden'); try { const fd = new FormData(sf); await api('/settings', { method: 'PUT', body: { approvalMode: fd.get('approvalMode'), maxValuerSharePct: fd.get('maxValuerSharePct'), valuerIdPrefix: fd.get('valuerIdPrefix'), agencyIdPrefix: fd.get('agencyIdPrefix'), declineCooldownHours: fd.get('declineCooldownHours'), blockAfterDeclines: fd.get('blockAfterDeclines'), lateGraceMins: fd.get('lateGraceMins'), contractAlertDays: fd.get('contractAlertDays'), dispatchWaveSize: fd.get('dispatchWaveSize'), dispatchWaveSecs: fd.get('dispatchWaveSecs'), auctionWeightTolPct: fd.get('auctionWeightTolPct'), auctionPurityTolPts: fd.get('auctionPurityTolPts'), auctionValueTolPct: fd.get('auctionValueTolPct'), independentPayout: readPayout(fd) } }); toast('Saved', 'Settings updated.', 'completed'); refresh(); } catch (ex) { err.textContent = ex.message; err.classList.remove('hidden'); } };
 }
 window.approveValuer = async id => { try { await api(`/valuers/${encodeURIComponent(id)}/approve`, { method: 'POST' }); toast('Approved', `${valuerName(id)} is now visible to branches.`, 'approved'); refresh(); } catch (e) { toast('Not approved', e.message, 'rejected'); } };
 window.rejectValuer = id => openModal('Reject valuer', `<form class="space-y-3"><div><label class="lbl">Reason (sent to the agency)</label><input name="reason" class="inp" placeholder="e.g. KYC copy unclear" required></div><p class="form-err text-xs text-red-400 hidden"></p><button type="submit" class="btn w-full bg-red-600 hover:bg-red-700 py-2.5">Reject</button></form>`,
