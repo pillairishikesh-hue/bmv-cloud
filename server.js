@@ -316,6 +316,7 @@ const goldLoanSchema = new mongoose.Schema({
   valuerValuation: Number,
   scheme: String, // bullet | monthly_interest | emi
   emi: Number, emiStart: Date, emiSchedule: { type: Array, default: undefined }, // v15 monthly EMI loans
+  emiTiming: String, tenureUnit: String, // v16: EMI at the start (advance) or end (arrears) of each month; tenure entered in months or years
   amount: Number,
   interestPct: Number,
   penalPct: Number,
@@ -1585,24 +1586,30 @@ function schemeTenure(scheme, tenureMonths) {
   if (!Number.isInteger(tenureMonths) || tenureMonths < 1 || tenureMonths > (scheme === 'bullet' ? 12 : 36)) throw new HttpError(400, scheme === 'bullet' ? 'A bullet repayment loan can run for 1 to 12 months.' : 'Tenure must be 1 to 36 months.');
   if (scheme === 'emi' && tenureMonths < 3) throw new HttpError(400, 'An EMI loan must run for at least 3 months.');
 }
-function emiAmount(P, pct, n) {
+const parseTiming = x => x === 'advance' ? 'advance' : 'arrears';
+const parseTenureUnit = (x, months) => x === 'years' && months % 12 === 0 ? 'years' : 'months';
+// EMI on the reducing balance at 1/12 of the yearly rate a month.
+// arrears: paid at the end of each month (first EMI one month after disbursal): EMI = P r (1+r)^n / ((1+r)^n - 1)
+// advance: paid at the start of each month (first EMI on the day of disbursal): EMI = P r (1+r)^(n-1) / ((1+r)^n - 1)
+function emiAmount(P, pct, n, timing = 'arrears') {
   const r = pct / 1200;
-  return Math.ceil(r ? P * r * Math.pow(1 + r, n) / (Math.pow(1 + r, n) - 1) : P / n);
+  if (!r) return Math.ceil(P / n);
+  return Math.ceil(P * r * Math.pow(1 + r, timing === 'advance' ? n - 1 : n) / (Math.pow(1 + r, n) - 1));
 }
-// Instalment k falls due k months after the start; the last instalment absorbs the rounding
-function emiSchedule(P, pct, n, start) {
-  const emi = emiAmount(P, pct, n), r = pct / 1200, rows = [];
+// Each row: the EMI split into interest (one month on the balance outstanding) and principal; the last EMI absorbs the rounding
+function emiSchedule(P, pct, n, start, timing = 'arrears') {
+  const emi = emiAmount(P, pct, n, timing), r = pct / 1200, rows = [], adv = timing === 'advance';
   let bal = P;
   for (let k = 1; k <= n; k++) {
-    const interest = r2(bal * r);
+    const interest = adv && k === 1 ? 0 : r2(bal * r);
     let principal = r2(Math.min(bal, emi - interest));
     if (k === n) principal = r2(bal);
     bal = r2(bal - principal);
-    rows.push({ no: k, due: addMonths(start, k), emi: r2(principal + interest), interest, principal, balance: bal });
+    rows.push({ no: k, due: addMonths(start, adv ? k - 1 : k), emi: r2(principal + interest), interest, principal, balance: bal });
   }
   return rows;
 }
-const emiTotal = (P, pct, n) => Math.round(emiSchedule(P, pct, n, new Date()).reduce((t, x) => t + x.emi, 0));
+const emiTotal = (P, pct, n, timing) => Math.round(emiSchedule(P, pct, n, new Date(), timing).reduce((t, x) => t + x.emi, 0));
 // Largest loan within the tiered LTV; for bullet loans the LTV is on principal plus interest to maturity
 function maxLoan(value, s, scheme, interestPct, months) {
   const g = growth(scheme, interestPct, months);
@@ -1675,6 +1682,7 @@ async function buildLoan(loan, b, s, body) {
   const tenureMonths = body.tenureMonths === '' || body.tenureMonths == null ? s.glTenureMonths : num(body.tenureMonths);
   if (!(interestPct >= 0 && interestPct <= 36)) throw new HttpError(400, 'Interest must be between 0 and 36% a year.');
   schemeTenure(scheme, tenureMonths);
+  const emiTiming = scheme === 'emi' ? parseTiming(body.emiTiming) : undefined, tenureUnit = parseTenureUnit(body.tenureUnit, tenureMonths);
   const eligible = maxLoan(q.securityValue, s, scheme, interestPct, tenureMonths);
   const amount = num(body.amount);
   if (!(amount >= 1000)) throw new HttpError(400, 'Enter a loan amount of at least ₹1,000.');
@@ -1693,9 +1701,9 @@ async function buildLoan(loan, b, s, body) {
   Object.assign(loan, {
     borrower, items: q.items, totals: q.totals, rate: q.rate, securityValue: q.securityValue, valuerValuation: q.valuerValuation,
     scheme, amount, interestPct, tenureMonths, penalPct: s.glPenalPct, processingFee: Math.round(amount * s.glProcessingFeePct / 100), ltvPct: ltvFor(amount, s),
-    ltvActualPct: Math.round(amount * g / q.securityValue * 10000) / 100, eligible, maturityAmount: scheme === 'emi' ? emiTotal(amount, interestPct, tenureMonths) : Math.round(amount * g), disbursalMode, packetNo, noticeDays: s.glNoticeDays,
-    loanNo: loanNo || undefined, emi: scheme === 'emi' ? emiAmount(amount, interestPct, tenureMonths) : undefined,
-    emiSchedule: scheme === 'emi' ? emiSchedule(amount, interestPct, tenureMonths, new Date()) : undefined // preview; dated again on sanction
+    ltvActualPct: Math.round(amount * g / q.securityValue * 10000) / 100, eligible, maturityAmount: scheme === 'emi' ? emiTotal(amount, interestPct, tenureMonths, emiTiming) : Math.round(amount * g), disbursalMode, packetNo, noticeDays: s.glNoticeDays,
+    loanNo: loanNo || undefined, emi: scheme === 'emi' ? emiAmount(amount, interestPct, tenureMonths, emiTiming) : undefined, emiTiming, tenureUnit,
+    emiSchedule: scheme === 'emi' ? emiSchedule(amount, interestPct, tenureMonths, new Date(), emiTiming) : undefined // preview; dated again on sanction
   });
   return loan;
 }
@@ -1837,6 +1845,7 @@ function loanState(l, asOf = new Date()) {
     if (l.status === 'closed') { const wd = workingDaysBetween(l.closedAt, asOf); s.releasePendingDays = wd; s.releaseLate = wd > RELEASE_DAYS; s.compensationSoFar = Math.max(0, wd - RELEASE_DAYS) * RELEASE_COMP_PER_DAY; }
     return s;
   }
+  if (l.scheme === 'emi' && l.emiSchedule) return emiLoanState(l, asOf);
   const principal = l.principalOut ?? l.amount;
   const from = l.accruedTo || l.sanctionedAt;
   const interest = r2((l.interestBal || 0) + principal * l.interestPct / 100 / 365 * daysBetween(from, asOf));
@@ -1862,6 +1871,43 @@ function loanState(l, asOf = new Date()) {
   }
   return out;
 }
+// v16 EMI loans: interest is charged a month at a time with each EMI (1/12 of the yearly rate on the balance for that month),
+// not daily. A part-prepayment lowers the interest in later EMIs; a late EMI does not raise it (penal interest covers lateness).
+// Closing between EMIs adds interest for the days since the last EMI date.
+function emiLoanState(l, asOf) {
+  const rows = l.emiSchedule, r = l.interestPct / 1200, adv = l.emiTiming === 'advance';
+  const start = new Date(l.emiStart || l.sanctionedAt);
+  const pays = (l.txns || []).filter(t => (t.type === 'payment' || t.type === 'closure') && new Date(t.at) >= start);
+  const principalPaidBy = d => pays.filter(t => dayNo(t.at) <= dayNo(d)).reduce((a, t) => a + (t.principal || 0), 0);
+  const principal = l.principalOut ?? l.amount;
+  let interestDue = 0, lastDate = start;
+  rows.forEach((row, i) => {
+    if (dayNo(row.due) > dayNo(asOf)) return;
+    lastDate = row.due;
+    if (adv && i === 0) return; // the first advance EMI is all principal
+    const prev = i === 0 ? start : rows[i - 1].due, schedOpen = i === 0 ? l.amount : rows[i - 1].balance;
+    interestDue += r2(r * Math.min(schedOpen, Math.max(0, l.amount - principalPaidBy(prev))));
+  });
+  const interestPaid = pays.reduce((a, t) => a + (t.interest || 0), 0);
+  const interestOut = Math.max(0, r2(interestDue - interestPaid));
+  // only if the loan is closed today; none once every EMI has fallen due (lateness is covered by penal interest)
+  const broken = dayNo(asOf) >= dayNo(rows[rows.length - 1].due) ? 0 : r2(principal * l.interestPct / 100 / 365 * daysBetween(lastDate, asOf));
+  const em = emiPosition(l, asOf);
+  let penal = l.penalBal || 0;
+  const from = l.accruedTo || l.sanctionedAt;
+  if (em.arrears > 0 && em.oldestUnpaid) penal += em.arrears * (l.penalPct || 0) / 100 / 365 * daysBetween(new Date(Math.max(new Date(from), new Date(em.oldestUnpaid.due))), asOf);
+  penal = r2(penal);
+  const payable = Math.ceil(r2(principal + interestOut + broken + penal));
+  const pastDue = dayNo(asOf) - dayNo(l.dueDate);
+  const emiLate = em.arrears > 0 && em.oldestUnpaid ? daysBetween(em.oldestUnpaid.due, asOf) : 0;
+  const dpd = Math.max(0, pastDue, emiLate);
+  const bucket = dpd === 0 ? 'regular' : dpd <= 30 ? 'sma0' : dpd <= 60 ? 'sma1' : dpd <= 90 ? 'sma2' : 'npa';
+  const auction = (l.notices || []).filter(n => n.kind === 'auction').slice(-1)[0];
+  const next = em.next ? { no: em.next.no, due: em.next.due, amount: Math.min(payable, Math.ceil(em.next.emi - em.nextPaid)) } : null;
+  return { principal: r2(principal), interest: r2(interestOut + broken), emiInterestDue: interestOut, brokenInterest: broken, penal, payable, dpd, bucket, daysToDue: Math.max(0, -pastDue), status: dpd > 0 ? 'overdue' : 'active',
+    auctionDue: !!(auction && dpd > 0 && new Date(auction.auctionAfter) <= asOf),
+    emi: l.emi, emiTiming: l.emiTiming || 'arrears', emisTotal: rows.length, emisDue: em.dueCount, emisPaid: em.paidCount, emiArrears: r2(em.arrears), emiDueNow: em.arrears > 0 ? Math.min(payable, Math.ceil(em.arrears + penal)) : 0, nextEmi: next, emiPaidTotal: r2(em.paid) };
+}
 // Where an EMI loan stands against its schedule: payments towards interest and principal since the schedule began cover instalments in order
 function emiPosition(l, asOf) {
   const start = new Date(l.emiStart || l.sanctionedAt);
@@ -1884,10 +1930,26 @@ function crystallize(l, now) {
   return s;
 }
 function startServicing(l, now) {
-  if (l.scheme === 'emi') Object.assign(l, { emi: emiAmount(l.amount, l.interestPct, l.tenureMonths), emiStart: now, emiSchedule: emiSchedule(l.amount, l.interestPct, l.tenureMonths, now) });
+  if (l.scheme === 'emi') setEmiSchedule(l, l.amount, now);
   Object.assign(l, { principalOut: l.amount, interestBal: 0, penalBal: 0, accruedTo: now, interestPaidThrough: now, txns: [{ txnId: 'T1', type: 'disbursal', at: now, amount: l.amount, principal: l.amount, interest: 0, penal: 0, mode: l.disbursalMode, by: l.gloId, balanceAfter: l.amount }], notices: [], renewalCount: 0 });
+  // EMI in advance: the first EMI is taken out of the disbursal
+  if (l.scheme === 'emi' && l.emiTiming === 'advance') {
+    const first = l.emiSchedule[0];
+    l.txns[0].netPaid = r2(l.amount - first.emi);
+    collectFirstEmi(l, now, 'deducted', 'From the disbursal', l.gloId);
+  }
 }
-const PAY_MODES = { cash: 'Cash', account: 'Debit to savings account', upi: 'UPI', neft: 'NEFT / RTGS', cheque: 'Cheque' };
+function setEmiSchedule(l, P, now) {
+  const timing = parseTiming(l.emiTiming);
+  const rows = emiSchedule(P, l.interestPct, l.tenureMonths, now, timing);
+  Object.assign(l, { emiTiming: timing, emi: emiAmount(P, l.interestPct, l.tenureMonths, timing), emiStart: now, emiSchedule: rows, dueDate: rows[rows.length - 1].due });
+}
+function collectFirstEmi(l, now, mode, ref, by) {
+  const first = l.emiSchedule[0];
+  l.principalOut = r2(l.principalOut - first.principal);
+  l.txns = [...(l.txns || []), { txnId: nextTxnId(l), receiptNo: receiptNo(l), type: 'payment', at: now, amount: first.emi, penal: 0, interest: 0, principal: first.principal, roundOff: 0, mode, ref, by, balanceAfter: l.principalOut, emiNo: 1 }];
+}
+const PAY_MODES = { cash: 'Cash', account: 'Debit to savings account', upi: 'UPI', neft: 'NEFT / RTGS', cheque: 'Cheque' }; // 'deducted' (first advance EMI) is set by the system only
 function cleanPayMode(body, amount) {
   const mode = PAY_MODES[body.mode] ? body.mode : 'cash';
   if (mode === 'cash' && amount >= 200000) throw new HttpError(400, 'Cash payments must be below ₹2,00,000 (Income Tax Act). Use another mode.');
@@ -1917,6 +1979,7 @@ app.post('/api/loans/:id/payments', auth('glo'), wrap(async (req, res) => {
   if (!(amount >= 1)) throw new HttpError(400, 'Enter the amount received.');
   if (amount > s.payable) throw new HttpError(400, `That is more than the full amount to close the loan today (${inr(s.payable)}).`);
   const { mode, ref } = cleanPayMode(req.body, amount);
+  if (l.scheme === 'emi' && l.emiSchedule && amount < s.payable) l.interestBal = s.emiInterestDue; // the days since the last EMI are charged only on closure
   let left = amount;
   const penal = r2(Math.min(left, l.penalBal)); left = r2(left - penal);
   const interest = r2(Math.min(left, l.interestBal)); left = r2(left - interest);
@@ -1959,6 +2022,7 @@ app.post('/api/loans/:id/renewal', auth('glo'), wrap(async (req, res) => {
   const tenureMonths = req.body.tenureMonths === '' || req.body.tenureMonths == null ? s.glTenureMonths : num(req.body.tenureMonths);
   if (!(interestPct >= 0 && interestPct <= 36)) throw new HttpError(400, 'Interest must be between 0 and 36% a year.');
   schemeTenure(scheme, tenureMonths);
+  const emiTiming = scheme === 'emi' ? parseTiming(req.body.emiTiming) : undefined, tenureUnit = parseTenureUnit(req.body.tenureUnit, tenureMonths);
   const eligible = maxLoan(q.securityValue, s, scheme, interestPct, tenureMonths);
   const amount = num(req.body.amount);
   if (!(amount >= 1000)) throw new HttpError(400, 'The renewed loan must be at least ₹1,000. To close the loan, take a full payment instead.');
@@ -1966,13 +2030,14 @@ app.post('/api/loans/:id/renewal', auth('glo'), wrap(async (req, res) => {
   const dues = r2(q.state.interest + q.state.penal), principalNow = q.state.principal;
   const topUp = r2(Math.max(0, amount - principalNow)), paydown = r2(Math.max(0, principalNow - amount));
   const fee = Math.round(topUp * s.glProcessingFeePct / 100);
-  const net = r2(dues + paydown + fee - topUp); // > 0: borrower pays; < 0: paid out to the borrower
+  const firstEmi = scheme === 'emi' && emiTiming === 'advance' ? emiSchedule(amount, interestPct, tenureMonths, new Date(), 'advance')[0].emi : 0; // EMI in advance: the first EMI is due on renewal
+  const net = r2(dues + paydown + fee - topUp + firstEmi); // > 0: borrower pays; < 0: paid out to the borrower
   const pay = net > 0 ? cleanPayMode(req.body, net) : { mode: ['cash', 'account', 'neft'].includes(req.body.mode) ? req.body.mode : 'account', ref: str(req.body.ref).slice(0, 40) };
   if (net < 0 && pay.mode === 'cash' && -net > 20000) throw new HttpError(400, 'Cash payout is limited to ₹20,000. Choose credit to account or NEFT.');
   if (amount > 250000 && !l.borrower.pan && l.borrower.kycType !== 'PAN') throw new HttpError(400, 'The borrower\'s PAN is needed for a loan above ₹2.5 lakh. Record it on a new loan.');
   const g = growth(scheme, interestPct, tenureMonths);
   l.pending = { type: 'renewal', at: new Date(), amount, scheme, interestPct, tenureMonths, eligible, dues, principalBefore: principalNow, topUp, paydown, processingFee: fee, net, mode: pay.mode, ref: pay.ref,
-    securityValue: q.securityValue, rate: q.rate, items: q.items, totals: q.totals, ltvPct: ltvFor(amount, s), ltvActualPct: Math.round(amount * g / q.securityValue * 10000) / 100, maturityAmount: scheme === 'emi' ? emiTotal(amount, interestPct, tenureMonths) : Math.round(amount * g), emi: scheme === 'emi' ? emiAmount(amount, interestPct, tenureMonths) : undefined };
+    securityValue: q.securityValue, rate: q.rate, items: q.items, totals: q.totals, ltvPct: ltvFor(amount, s), ltvActualPct: Math.round(amount * g / q.securityValue * 10000) / 100, maturityAmount: scheme === 'emi' ? emiTotal(amount, interestPct, tenureMonths, emiTiming) : Math.round(amount * g), emi: scheme === 'emi' ? emiAmount(amount, interestPct, tenureMonths, emiTiming) : undefined, emiTiming, tenureUnit, firstEmi };
   const otp = setPendingOtp(l);
   await servicedSave(l);
   res.json({ loan: loanView(l), demoOtp: otp, otpNote: 'SMS is not connected yet, so the OTP is shown here for the demo.' });
@@ -2017,14 +2082,18 @@ app.post('/api/loans/:id/pending/confirm', auth('glo'), wrap(async (req, res) =>
     const s = crystallize(l, now);
     // dues may have grown since the quote (a day passed); the renewal settles them as they stand now
     const dues = r2(s.interest + s.penal), paydown = r2(Math.max(0, s.principal - p.amount)), topUp = r2(Math.max(0, p.amount - s.principal));
-    const net = r2(dues + paydown + p.processingFee - topUp);
+    const net = r2(dues + paydown + p.processingFee - topUp + (p.firstEmi || 0));
     l.history = [...(l.history || []), { at: now, amount: l.amount, scheme: l.scheme, interestPct: l.interestPct, tenureMonths: l.tenureMonths, sanctionedAt: l.sanctionedAt, dueDate: l.dueDate, securityValue: l.securityValue, rate: l.rate, ltvActualPct: l.ltvActualPct }];
-    l.txns = [...(l.txns || []), { txnId: nextTxnId(l), receiptNo: receiptNo(l), type: topUp > 0 ? 'topup' : 'renewal', at: now, amount: Math.abs(net), net, penal: s.penal, interest: s.interest, principal: paydown, topUp, processingFee: p.processingFee, mode: p.mode, ref: p.ref, by: req.user.id, balanceAfter: p.amount }];
+    l.txns = [...(l.txns || []), { txnId: nextTxnId(l), receiptNo: receiptNo(l), type: topUp > 0 ? 'topup' : 'renewal', at: now, amount: Math.abs(r2(net - (p.firstEmi || 0))), net: r2(net - (p.firstEmi || 0)), penal: s.penal, interest: s.interest, principal: paydown, topUp, processingFee: p.processingFee, mode: p.mode, ref: p.ref, by: req.user.id, balanceAfter: p.amount }];
     Object.assign(l, { originalAmount: l.originalAmount || l.amount, amount: p.amount, principalOut: p.amount, interestBal: 0, penalBal: 0, accruedTo: now, interestPaidThrough: now, scheme: p.scheme, interestPct: p.interestPct, tenureMonths: p.tenureMonths,
       sanctionedAt: now, dueDate: addMonths(now, p.tenureMonths), securityValue: p.securityValue, rate: p.rate, items: p.items, totals: p.totals, eligible: p.eligible, ltvPct: p.ltvPct, ltvActualPct: p.ltvActualPct, maturityAmount: p.maturityAmount,
       processingFee: p.processingFee, renewalCount: (l.renewalCount || 0) + 1, lastRenewedAt: now, otpVerifiedAt: now, notices: [] });
-    if (p.scheme === 'emi') Object.assign(l, { emi: emiAmount(p.amount, p.interestPct, p.tenureMonths), emiStart: now, emiSchedule: emiSchedule(p.amount, p.interestPct, p.tenureMonths, now) });
-    else Object.assign(l, { emi: undefined, emiStart: undefined, emiSchedule: undefined });
+    l.tenureUnit = p.tenureUnit;
+    if (p.scheme === 'emi') {
+      l.emiTiming = p.emiTiming;
+      setEmiSchedule(l, p.amount, now);
+      if (l.emiTiming === 'advance') collectFirstEmi(l, new Date(now.getTime() + 1), p.mode, p.ref || 'With the renewal', req.user.id);
+    } else Object.assign(l, { emi: undefined, emiStart: undefined, emiSchedule: undefined, emiTiming: undefined });
   } else if (p.type === 'release') {
     if (l.status !== 'closed') throw new HttpError(400, 'The loan is not in the repaid state.');
     const wd = workingDaysBetween(l.closedAt, now), late = Math.max(0, wd - RELEASE_DAYS);
