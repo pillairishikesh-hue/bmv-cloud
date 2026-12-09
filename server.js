@@ -65,7 +65,9 @@ const settingsSchema = new mongoose.Schema({
   valuerIdPrefix: { type: String, default: 'VAL' },
   agencyIdPrefix: { type: String, default: 'AG' },
   independentPayout: { type: payoutSchema, default: () => ({}) },
-  declineCooldownHours: { type: Number, default: 24 }, // a valuer who declines or cancels is paused for new requests this long
+  declineCooldownHours: { type: Number, default: 24 },
+  dispatchWaveSize: { type: Number, default: 5 }, // quick requests: valuers per round
+  dispatchWaveSecs: { type: Number, default: 60 }, // quick requests: wait this long before the next round // a valuer who declines or cancels is paused for new requests this long
   blockAfterDeclines: { type: Number, default: 3 }, // declines/cancellations before a valuer is blocked for that branch
   lateGraceMins: { type: Number, default: 10 }, // arrival counts as late when this many minutes past the promised ETA
   contractAlertDays: { type: Number, default: 60 }, // warn head office this many days before an agency contract expires
@@ -212,6 +214,12 @@ const bookingSchema = new mongoose.Schema({
   pickedRank: Number, // 1 = GLO picked the nearest available valuer
   nearestValuerSysId: String,
   nearestDistanceKm: Number,
+  // v14 quick requests: offered to the nearest valuers in rounds, the first to accept gets it
+  dispatchMode: String, // quick | (blank = the GLO picked one valuer)
+  dispatchWave: Number, waveStartedAt: Date, dispatchEndedAt: Date,
+  offeredTo: { type: [String], default: undefined }, // valuers who can still accept
+  triedSysIds: { type: [String], default: undefined }, // everyone it was offered to, in order
+  passedSysIds: { type: [String], default: undefined },
   // requested | accepted (en route) | arrived | in_progress | valued | closed_disbursed | closed_not_interested | closed_rejected
   // | rejected (valuer declined) | cancelled_by_valuer | cancelled_by_glo
   status: { type: String, default: 'requested' },
@@ -456,7 +464,7 @@ async function regionBranchCodes(u) { return (await Branch.find(branchFilter(u))
 // Bookings the user may see
 async function bookingFilter(u) {
   if (u.role === 'glo') return { branchCode: u.branchCode };
-  if (u.role === 'valuer') return { valuerSysId: u.id };
+  if (u.role === 'valuer') return { $or: [{ valuerSysId: u.id }, { status: 'requested', offeredTo: u.id }] };
   if (u.role === 'agency') return { agencyId: u.id };
   if (u.role === 'region') return { ...inInst(u), branchCode: { $in: await regionBranchCodes(u) } };
   return inInst(u);
@@ -641,6 +649,8 @@ app.put('/api/settings', auth('ho'), wrap(async (req, res) => {
   if (b.independentPayout) s.independentPayout = cleanPayout(b.independentPayout);
   const setNum = (k, label, min, max) => { if (b[k] == null || b[k] === '') return; const v = num(b[k]); if (!(v >= min && v <= max)) throw new HttpError(400, `${label} must be between ${min} and ${max}.`); s[k] = v; };
   setNum('declineCooldownHours', 'Pause after a decline (hours)', 0, 168);
+  setNum('dispatchWaveSize', 'Valuers per round (quick request)', 1, 20);
+  setNum('dispatchWaveSecs', 'Seconds before the next round (quick request)', 15, 600);
   setNum('blockAfterDeclines', 'Declines before blocking', 1, 50);
   setNum('lateGraceMins', 'Late arrival grace (minutes)', 0, 240);
   setNum('contractAlertDays', 'Contract alert (days)', 1, 365);
@@ -939,7 +949,19 @@ app.get('/api/bookings', auth(), wrap(async (req, res) => {
   // valuers: flag cases whose lender runs the gold loan desk, so the valuation is taken item by item
   const desk = {};
   if (u.role === 'valuer') for (const inst of new Set(rows.filter(b => ACTIVE_FOR_DESK.includes(b.status)).map(b => b.instId || DEFAULT_INST))) desk[inst] = !!(await getSettings(inst)).loanDeskOn;
-  res.json(rows.map(b => ({ ...b, gloName: gloName[b.gloId] || b.gloId, bankName: bankName[b.branchCode] || DEMO_BANK, loanDesk: desk[b.instId || DEFAULT_INST] || undefined })));
+  // valuers: how far a quick-request branch is from them; everyone else: who else it was offered to stays internal
+  let offerKm = {};
+  if (u.role === 'valuer' && rows.some(b => !b.valuerSysId)) {
+    const me = await Valuer.findOne({ sysId: u.id }).lean();
+    const brs = await Branch.find({ branchCode: { $in: [...new Set(rows.filter(b => !b.valuerSysId).map(b => b.branchCode))] } }).lean();
+    for (const br of brs) offerKm[br.branchCode] = me && me.lat != null ? Math.round(km(br.location.coordinates[1], br.location.coordinates[0], me.lat, me.lng) * 100) / 100 : null;
+  }
+  res.json(rows.map(b => {
+    const o = { ...b, gloName: gloName[b.gloId] || b.gloId, bankName: bankName[b.branchCode] || DEMO_BANK, loanDesk: desk[b.instId || DEFAULT_INST] || undefined };
+    if (u.role === 'valuer' && !b.valuerSysId) { o.distanceKm = offerKm[b.branchCode]; o.isOffer = true; delete o.offeredTo; delete o.triedSysIds; delete o.passedSysIds; delete o.nearestValuerSysId; delete o.nearestDistanceKm; }
+    if (u.role !== 'valuer') o.offeredCount = (b.offeredTo || []).length;
+    return o;
+  }));
 }));
 const ACTIVE_FOR_DESK = ['requested', 'accepted', 'arrived', 'in_progress'];
 
@@ -947,6 +969,7 @@ app.post('/api/bookings', auth('glo'), wrap(async (req, res) => {
   const { valuerSysId, lan, repeatOf, customerName } = req.body;
   const branch = await Branch.findOne({ branchCode: req.user.branchCode });
   if (!branch) throw new HttpError(400, 'Your branch was not found.');
+  if (req.body.mode === 'quick') return createQuickRequest(req, res, branch);
   const v = await Valuer.findOne({ sysId: valuerSysId });
   if (!v || !bookable(v) || !servesInst(v, branch.instId) || !servesBranch(v, branch, await instBranchCodes(branch.instId))) throw new HttpError(400, 'This valuer is not available for your branch.');
   // a valuer shared from another lender works directly for this lender: their agency there is not this lender's agency
@@ -972,9 +995,81 @@ app.post('/api/bookings', auth('glo'), wrap(async (req, res) => {
   res.status(201).json(booking);
 }));
 
+// ---------- Quick requests (v14): offer to the nearest valuers in rounds, first to accept gets it ----------
+const bookingLocks = new Map();
+function withBookingLock(id, fn) { // one change at a time per booking (two valuers accepting at once)
+  const prev = bookingLocks.get(id) || Promise.resolve();
+  const run = prev.then(fn, fn);
+  bookingLocks.set(id, run.catch(() => {}).then(() => { if (bookingLocks.get(id) === run) bookingLocks.delete(id); }));
+  return run;
+}
+// The next round: the nearest available valuers not offered this request yet
+async function nextRound(branch, tried, size) {
+  const c = await candidatesFor(branch);
+  return c.list.filter(x => x.v.status === 'available' && !x.blacklisted && !tried.includes(x.v.sysId)).slice(0, size);
+}
+async function offerRound(b, branch, picks, req) {
+  const [bLng, bLat] = branch.location.coordinates;
+  b.offeredTo = [...(b.offeredTo || []), ...picks.map(x => x.v.sysId)];
+  b.triedSysIds = [...(b.triedSysIds || []), ...picks.map(x => x.v.sysId)];
+  b.dispatchWave = (b.dispatchWave || 0) + 1; b.waveStartedAt = new Date();
+  await b.save();
+  for (const x of picks) await notify([`valuer:${x.v.sysId}`], 'requested', 'New request: first to accept gets it',
+    `${branch.bankName || DEMO_BANK}, ${branch.branchName}: ${tag(b)}, ${Math.round(km(bLat, bLng, x.v.lat, x.v.lng) * 10) / 10} km away. Sent to several valuers; the first to accept gets it.`, b.bookingId);
+}
+async function createQuickRequest(req, res, branch) {
+  const s = await getSettings(branch.instId);
+  const size = s.dispatchWaveSize || 5;
+  const picks = await nextRound(branch, [], size);
+  if (!picks.length) throw new HttpError(400, 'No valuers are available near your branch right now.');
+  const b = await Booking.create({
+    bookingId: 'BK-' + Math.floor(100000 + Math.random() * 900000), refId: await nextRefId(), repeatOf: req.body.repeatOf || undefined, instId: branch.instId || DEFAULT_INST,
+    branchCode: branch.branchCode, gloId: req.user.id, lan: String(req.body.lan || '').trim(), customerName: String(req.body.customerName || '').trim().slice(0, 120) || undefined,
+    dispatchMode: 'quick', nearestValuerSysId: picks[0].v.sysId, nearestDistanceKm: Math.round(picks[0].distanceKm * 100) / 100, offeredTo: [], triedSysIds: [], passedSysIds: [], dispatchWave: 0
+  });
+  await offerRound(b, branch, picks, req);
+  await notify([hoKey(req.user)], 'requested', 'New valuation request', `${branch.branchName}: ${tag(b)} sent to the ${picks.length} nearest valuers by ${req.user.name}.`, b.bookingId);
+  await notify([`glo:${req.user.id}`], 'sent', 'Request sent', `${tag(b)} sent to the ${picks.length} nearest valuer${picks.length === 1 ? '' : 's'}. The first to accept gets it; if nobody answers in ${s.dispatchWaveSecs || 60} seconds it goes to the next ${size}.`, b.bookingId);
+  res.status(201).json(b);
+}
+// Called every few seconds: move unanswered quick requests on to the next round, or give up when no one is left
+async function advanceQuickRequests() {
+  const open = await Booking.find({ status: 'requested', dispatchMode: 'quick' });
+  for (const b0 of open) {
+    const s = await getSettings(b0.instId);
+    if (Date.now() - new Date(b0.waveStartedAt).getTime() < (s.dispatchWaveSecs || 60) * 1000) continue;
+    await withBookingLock(b0.bookingId, async () => {
+      const b = await Booking.findOne({ bookingId: b0.bookingId });
+      if (!b || b.status !== 'requested' || b.valuerSysId) return;
+      if (Date.now() - new Date(b.waveStartedAt).getTime() < (s.dispatchWaveSecs || 60) * 1000) return;
+      await nextRoundOrEnd(b, s);
+    });
+  }
+}
+async function nextRoundOrEnd(b, s) {
+  const branch = await Branch.findOne({ branchCode: b.branchCode });
+  const picks = branch ? await nextRound(branch, b.triedSysIds || [], s.dispatchWaveSize || 5) : [];
+  if (picks.length) {
+    await offerRound(b, branch, picks);
+    await notify([`glo:${b.gloId}`], 'sent', `Round ${b.dispatchWave}: sent to more valuers`, `No one has accepted ${tag(b)} yet, so it went to the next ${picks.length} nearest valuer${picks.length === 1 ? '' : 's'}.`, b.bookingId);
+    return;
+  }
+  const left = b.offeredTo || [];
+  Object.assign(b, { status: 'unassigned', offeredTo: [], dispatchEndedAt: new Date(), respondedAt: new Date() });
+  await b.save();
+  await notify([`glo:${b.gloId}`], 'rejected', 'No valuer accepted', `No valuer accepted ${tag(b)} after ${b.dispatchWave} round${b.dispatchWave === 1 ? '' : 's'}. Send it again, or pick a valuer yourself.`, b.bookingId);
+  if (left.length) await notify(left.map(id => `valuer:${id}`), 'cancelled', 'Request closed', `${tag(b)} is no longer open.`, b.bookingId);
+}
+setInterval(() => { if (mongoose.connection.readyState === 1 || process.env.MONGODB_URI === 'test-fake') advanceQuickRequests().catch(e => console.error('Quick request rounds:', e.message)); }, 5000).unref();
+
 async function loadForValuer(req) {
   const b = await Booking.findOne({ bookingId: req.params.id });
   if (!b) throw new HttpError(404, 'Booking not found.');
+  if (b.dispatchMode === 'quick' && !b.valuerSysId && (b.triedSysIds || []).includes(req.user.id)) {
+    if (b.status === 'requested' && (b.offeredTo || []).includes(req.user.id)) return b;
+    throw new HttpError(400, b.status === 'requested' ? 'You passed on this request.' : 'This request is no longer open.');
+  }
+  if (b.dispatchMode === 'quick' && b.valuerSysId && b.valuerSysId !== req.user.id && (b.triedSysIds || []).includes(req.user.id)) throw new HttpError(400, 'Another valuer has already taken this request.');
   if (b.valuerSysId !== req.user.id) throw new HttpError(403, 'This booking is not assigned to you.');
   return b;
 }
@@ -983,9 +1078,21 @@ async function loadForGlo(req) {
   if (!b) throw new HttpError(404, 'Booking not found.');
   return b;
 }
-app.post('/api/bookings/:id/accept', auth('valuer'), wrap(async (req, res) => {
+app.post('/api/bookings/:id/accept', auth('valuer'), wrap(async (req, res) => withBookingLock(req.params.id, async () => {
   const b = await loadForValuer(req);
   if (b.status !== 'requested') return res.status(400).json({ message: 'This request is no longer open.' });
+  if (b.dispatchMode === 'quick' && !b.valuerSysId) {
+    // first to accept gets it: assign now, as if the GLO had picked this valuer
+    const v = await Valuer.findOne({ sysId: req.user.id });
+    if (!v || !bookable(v) || v.status !== 'available' || isPaused(v)) throw new HttpError(400, 'You are not available for new requests right now.');
+    const branch = await Branch.findOne({ branchCode: b.branchCode });
+    const vAgency = v.agencyId ? await Agency.findOne({ agencyId: v.agencyId }) : null;
+    const [bLng, bLat] = branch.location.coordinates;
+    const others = (b.offeredTo || []).filter(id => id !== v.sysId);
+    Object.assign(b, { valuerSysId: v.sysId, agencyId: vAgency && (vAgency.instId || DEFAULT_INST) === (b.instId || DEFAULT_INST) ? v.agencyId : null, distanceKm: Math.round(km(bLat, bLng, v.lat, v.lng) * 100) / 100, offeredTo: [], dispatchEndedAt: new Date() });
+    v.status = 'engaged'; await v.save();
+    if (others.length) await notify(others.map(id => `valuer:${id}`), 'cancelled', 'Request taken', `${tag(b)} was accepted by another valuer.`, b.bookingId);
+  }
   const v = await Valuer.findOne({ sysId: b.valuerSysId });
   b.status = 'accepted'; b.respondedAt = b.acceptedAt = new Date(); b.etaMins = Number(req.body.etaMins) || null;
   b.startLat = v.lat; b.startLng = v.lng; b.trackingMode = req.body.trackingMode === 'gps' ? 'gps' : 'simulated';
@@ -993,16 +1100,23 @@ app.post('/api/bookings/:id/accept', auth('valuer'), wrap(async (req, res) => {
   await notify([`glo:${b.gloId}`, b.agencyId && `agency:${b.agencyId}`, hoKey(req.user)], 'accepted', 'Valuer accepted',
     `${req.user.name} accepted ${tag(b)}${b.etaMins ? `, arriving in about ${b.etaMins} min` : ''}. Track them live on the map.`, b.bookingId);
   res.json(b);
-}));
-app.post('/api/bookings/:id/reject', auth('valuer'), wrap(async (req, res) => {
+})));
+app.post('/api/bookings/:id/reject', auth('valuer'), wrap(async (req, res) => withBookingLock(req.params.id, async () => {
   const b = await loadForValuer(req);
   if (b.status !== 'requested') return res.status(400).json({ message: 'This request is no longer open.' });
+  if (b.dispatchMode === 'quick' && !b.valuerSysId) {
+    // passing on a quick request carries no penalty; if everyone offered has passed, go to the next round at once
+    b.offeredTo = (b.offeredTo || []).filter(id => id !== req.user.id); b.passedSysIds = [...(b.passedSysIds || []), req.user.id];
+    await b.save();
+    if (!b.offeredTo.length) await nextRoundOrEnd(b, await getSettings(b.instId));
+    return res.json({ ok: true, passed: true });
+  }
   b.status = 'rejected'; b.respondedAt = new Date(); await b.save();
   await penaliseValuer(b);
   await notify([`glo:${b.gloId}`, b.agencyId && `agency:${b.agencyId}`, hoKey(req.user)], 'rejected', 'Valuer declined',
     `${req.user.name} declined ${tag(b)}. Please book another valuer.`, b.bookingId);
   res.json(b);
-}));
+})));
 // A decline or a cancellation after accepting: pause the valuer for new requests, count it, block for the branch past the limit
 async function penaliseValuer(b) {
   const s = await getSettings(b.instId);
@@ -1023,6 +1137,11 @@ app.post('/api/bookings/:id/cancel', auth('valuer', 'glo'), wrap(async (req, res
     noShow: role === 'glo' && /not (arriv|turn|come)|no.?show|late/i.test(reason) });
   if (!b.respondedAt) b.respondedAt = b.cancelledAt;
   await b.save();
+  if (role === 'glo' && !b.valuerSysId) { // a quick request nobody has taken yet
+    const left = b.offeredTo || []; b.offeredTo = []; await b.save();
+    if (left.length) await notify(left.map(id => `valuer:${id}`), 'cancelled', 'Request closed', `${tag(b)} was cancelled by the branch.`, b.bookingId);
+    return res.json(b);
+  }
   if (role === 'valuer') await penaliseValuer(b);
   else await Valuer.updateOne({ sysId: b.valuerSysId }, { status: 'available' });
   const v = await Valuer.findOne({ sysId: b.valuerSysId });
@@ -1106,7 +1225,8 @@ async function loadBookingForViewer(req) {
 }
 app.get('/api/bookings/:id/track', auth(), wrap(async (req, res) => {
   const b = await loadBookingForViewer(req);
-  const [v, branch] = await Promise.all([Valuer.findOne({ sysId: b.valuerSysId }), Branch.findOne({ branchCode: b.branchCode })]);
+  const [v, branch] = await Promise.all([b.valuerSysId ? Valuer.findOne({ sysId: b.valuerSysId }) : null, Branch.findOne({ branchCode: b.branchCode })]);
+  if (!v) throw new HttpError(400, 'No valuer has accepted this request yet.');
   const pos = currentPosition(b, v, branch);
   const [bLng, bLat] = branch.location.coordinates;
   const distM = Math.round(km(pos.lat, pos.lng, bLat, bLng) * 1000);
@@ -1238,7 +1358,7 @@ app.get('/api/risk', auth('ho', 'region'), wrap(async (req, res) => {
   const s = await getSettings(instOf(req.user));
   const scope = await bookingFilter(req.user); // the institution, or the regional user's branches
   const from = req.query.from ? new Date(req.query.from) : null, to = req.query.to ? new Date(req.query.to) : null;
-  const q = { ...scope, status: { $nin: ['rejected', 'cancelled_by_valuer', 'cancelled_by_glo'] } };
+  const q = { ...scope, status: { $nin: ['rejected', 'cancelled_by_valuer', 'cancelled_by_glo', 'unassigned'] }, valuerSysId: { $nin: [null, ''] } };
   if (from || to) q.requestedAt = Object.assign({}, from ? { $gte: from } : {}, to ? { $lt: to } : {});
   const rows = await Booking.find(q).select('bookingId refId lan branchCode gloId valuerSysId pickedRank nearestValuerSysId nearestDistanceKm distanceKm requestedAt').lean();
   const range = { ...scope, ...(from || to ? { requestedAt: q.requestedAt } : {}) };
