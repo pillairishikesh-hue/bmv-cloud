@@ -327,7 +327,12 @@ const goldLoanSchema = new mongoose.Schema({
   sanctionedAt: Date,
   dueDate: Date,
   cancelledAt: Date,
-  cancelReason: String
+  cancelReason: String,
+  // v13 servicing
+  principalOut: Number, interestBal: Number, penalBal: Number, accruedTo: Date, interestPaidThrough: Date,
+  txns: { type: Array, default: undefined }, notices: { type: Array, default: undefined }, history: { type: Array, default: undefined },
+  closedAt: Date, releasedAt: Date, release: Object, renewalCount: Number, lastRenewedAt: Date, originalAmount: Number,
+  pending: Object, pendingOtpHash: String, pendingOtpExp: Date, pendingAttempts: Number
 }, { collection: 'GoldLoan' });
 const GoldLoan = mongoose.model('GoldLoan', goldLoanSchema);
 
@@ -1583,7 +1588,7 @@ app.post('/api/goldrate/fetch', auth('ho'), wrap(async (req, res) => {
   res.json({ fetched: doc.rate22, ...(await rateInfo(instOf(req.user), s, false)) });
 }));
 app.get('/api/loans', auth('glo', 'ho', 'region'), wrap(async (req, res) => {
-  res.json((await GoldLoan.find(await loanFilter(req.user)).sort({ createdAt: -1 }).limit(2000).lean()).map(loanOut));
+  res.json((await GoldLoan.find(await loanFilter(req.user)).sort({ createdAt: -1 }).limit(2000).lean()).map(loanView));
 }));
 app.get('/api/loans/quote/:bookingId', auth('glo'), wrap(async (req, res) => {
   const s = await deskSettings(req.user);
@@ -1596,7 +1601,7 @@ app.get('/api/loans/quote/:bookingId', auth('glo'), wrap(async (req, res) => {
   res.json({ ...q, terms, eligible: maxLoan(q.securityValue, s, 'bullet', s.glInterestPct, s.glTenureMonths), purposes: LOAN_PURPOSES, kycTypes: KYC_TYPES,
     booking: { bookingId: b.bookingId, refId: b.refId, lan: b.lan, customerName: b.customerName, valuerSysId: b.valuerSysId, valuedAt: b.valuedAt, loanId: b.loanId } });
 }));
-app.get('/api/loans/:id', auth('glo', 'ho', 'region'), wrap(async (req, res) => res.json(loanOut(await loadLoan(req)))));
+app.get('/api/loans/:id', auth('glo', 'ho', 'region'), wrap(async (req, res) => res.json(loanView(await loadLoan(req)))));
 // GLO creates a draft loan from a valued case; the borrower gets an OTP to accept the terms
 app.post('/api/loans', auth('glo'), wrap(async (req, res) => {
   const s = await deskSettings(req.user);
@@ -1649,10 +1654,11 @@ app.post('/api/loans/:id/sanction', auth('glo'), wrap(async (req, res) => {
   await checkLoanNo(loan.loanNo, loan.instId, loan.loanId);
   const now = new Date();
   Object.assign(loan, { status: 'sanctioned', otpVerifiedAt: now, sanctionedAt: now, dueDate: addMonths(now, loan.tenureMonths), otpHash: undefined });
+  startServicing(loan, now);
   await loan.save();
   await closeBooking(b, req.user, { outcome: 'disbursed', lan: loan.loanNo, loanAmount: loan.amount, customerName: loan.borrower.name });
   await notify([hoKey(req.user)], 'closed', 'Gold loan sanctioned', `${req.user.name} sanctioned gold loan ${loan.loanNo} for ${inr(loan.amount)} at ${loan.branchName} (packet ${loan.packetNo}).`, b.bookingId);
-  res.json(loanOut(loan));
+  res.json(loanView(loan));
 }));
 app.post('/api/loans/:id/cancel', auth('glo'), wrap(async (req, res) => {
   const loan = await loadLoan(req);
@@ -1662,6 +1668,219 @@ app.post('/api/loans/:id/cancel', auth('glo'), wrap(async (req, res) => {
   await Booking.updateOne({ bookingId: loan.bookingId, loanId: loan.loanId }, { $unset: { loanId: 1 } });
   res.json(loanOut(loan));
 }));
+// ---------- Loan servicing (v13): interest, payments, renewal and top-up, closure, gold release, overdue and notices ----------
+const r2 = n => Math.round(n * 100) / 100;
+const dayNo = d => Math.floor(Date.parse(istDay(new Date(d))) / 86400000); // India calendar day number
+const daysBetween = (a, b) => Math.max(0, dayNo(b) - dayNo(a));
+// Bank working days: no Sundays and no 2nd or 4th Saturdays (public holidays are not known here)
+function workingDaysBetween(a, b) {
+  let n = 0;
+  for (let d = dayNo(a) + 1; d <= dayNo(b); d++) {
+    const x = new Date(d * 86400000), wd = x.getUTCDay(), nth = Math.ceil(x.getUTCDate() / 7);
+    if (wd === 0 || (wd === 6 && (nth === 2 || nth === 4))) continue;
+    n++;
+  }
+  return n;
+}
+const RELEASE_DAYS = 7, RELEASE_COMP_PER_DAY = 5000;
+// Where a loan stands on a given day: interest and penal interest accrue daily (simple) on the principal outstanding
+function loanState(l, asOf = new Date()) {
+  if (l.status !== 'sanctioned') {
+    const s = { principal: 0, interest: 0, penal: 0, payable: 0, dpd: 0, bucket: l.status, status: l.status };
+    if (l.status === 'closed') { const wd = workingDaysBetween(l.closedAt, asOf); s.releasePendingDays = wd; s.releaseLate = wd > RELEASE_DAYS; s.compensationSoFar = Math.max(0, wd - RELEASE_DAYS) * RELEASE_COMP_PER_DAY; }
+    return s;
+  }
+  const principal = l.principalOut ?? l.amount;
+  const from = l.accruedTo || l.sanctionedAt;
+  const interest = r2((l.interestBal || 0) + principal * l.interestPct / 100 / 365 * daysBetween(from, asOf));
+  let penal = l.penalBal || 0;
+  if (dayNo(asOf) > dayNo(l.dueDate)) penal += principal * (l.penalPct || 0) / 100 / 365 * daysBetween(new Date(Math.max(new Date(from), new Date(l.dueDate))), asOf);
+  penal = r2(penal);
+  const payable = Math.ceil(principal + interest + penal);
+  const pastDue = dayNo(asOf) - dayNo(l.dueDate);
+  // monthly-interest loans also fall due when interest is unpaid for more than a month
+  const interestLate = l.scheme === 'monthly_interest' ? daysBetween(l.interestPaidThrough || l.sanctionedAt, asOf) - 30 : 0;
+  const dpd = Math.max(0, pastDue, interestLate);
+  const bucket = dpd === 0 ? 'regular' : dpd <= 30 ? 'sma0' : dpd <= 60 ? 'sma1' : dpd <= 90 ? 'sma2' : 'npa';
+  const auction = (l.notices || []).filter(n => n.kind === 'auction').slice(-1)[0];
+  const auctionDue = !!(auction && dpd > 0 && new Date(auction.auctionAfter) <= asOf);
+  return { principal: r2(principal), interest, penal, payable, dpd, bucket, daysToDue: Math.max(0, -pastDue), status: dpd > 0 ? 'overdue' : 'active', auctionDue };
+}
+const loanView = l => { const o = loanOut(l); o.state = loanState(o); delete o.pendingOtpHash; return o; };
+// Fold accrued interest and penal into the balances, as of now
+function crystallize(l, now) {
+  const s = loanState(l, now);
+  Object.assign(l, { principalOut: s.principal, interestBal: s.interest, penalBal: s.penal, accruedTo: now });
+  return s;
+}
+function startServicing(l, now) {
+  Object.assign(l, { principalOut: l.amount, interestBal: 0, penalBal: 0, accruedTo: now, interestPaidThrough: now, txns: [{ txnId: 'T1', type: 'disbursal', at: now, amount: l.amount, principal: l.amount, interest: 0, penal: 0, mode: l.disbursalMode, by: l.gloId, balanceAfter: l.amount }], notices: [], renewalCount: 0 });
+}
+const PAY_MODES = { cash: 'Cash', account: 'Debit to savings account', upi: 'UPI', neft: 'NEFT / RTGS', cheque: 'Cheque' };
+function cleanPayMode(body, amount) {
+  const mode = PAY_MODES[body.mode] ? body.mode : 'cash';
+  if (mode === 'cash' && amount >= 200000) throw new HttpError(400, 'Cash payments must be below ₹2,00,000 (Income Tax Act). Use another mode.');
+  const ref = str(body.ref).slice(0, 40);
+  if (mode !== 'cash' && !ref) throw new HttpError(400, 'Enter the transaction / UTR / cheque reference.');
+  return { mode, ref };
+}
+async function loadServicedLoan(req, { glo = true } = {}) {
+  const l = await loadLoan(req);
+  if (glo && req.user.role !== 'glo') throw new HttpError(403, 'Only the branch GLO can do this.');
+  if (l.principalOut == null && l.status === 'sanctioned') startServicing(l, l.sanctionedAt || new Date()); // loans made before v13
+  return l;
+}
+const nextTxnId = l => 'T' + ((l.txns || []).length + 1);
+const receiptNo = l => `${l.loanNo}/R${String((l.txns || []).filter(t => t.type !== 'disbursal').length + 1).padStart(3, '0')}`;
+const servicedSave = async l => { ['txns', 'notices', 'history', 'release', 'pending'].forEach(k => l.markModified && l.markModified(k)); await l.save(); };
+
+app.get('/api/loans/:id/state', auth('glo', 'ho', 'region'), wrap(async (req, res) => res.json(loanView(await loadServicedLoan(req, { glo: false })))));
+
+// Payment at the branch: penal interest first, then interest, then principal. Paying everything closes the loan.
+app.post('/api/loans/:id/payments', auth('glo'), wrap(async (req, res) => {
+  const l = await loadServicedLoan(req);
+  if (l.status !== 'sanctioned') throw new HttpError(400, 'Payments can be taken only on an active loan.');
+  const now = new Date();
+  const s = crystallize(l, now);
+  const amount = r2(num(req.body.amount));
+  if (!(amount >= 1)) throw new HttpError(400, 'Enter the amount received.');
+  if (amount > s.payable) throw new HttpError(400, `That is more than the full amount to close the loan today (${inr(s.payable)}).`);
+  const { mode, ref } = cleanPayMode(req.body, amount);
+  let left = amount;
+  const penal = r2(Math.min(left, l.penalBal)); left = r2(left - penal);
+  const interest = r2(Math.min(left, l.interestBal)); left = r2(left - interest);
+  const principal = r2(Math.min(left, l.principalOut)); left = r2(left - principal);
+  l.penalBal = r2(l.penalBal - penal); l.interestBal = r2(l.interestBal - interest); l.principalOut = r2(l.principalOut - principal);
+  if (l.interestBal <= 0.009) { l.interestBal = 0; l.interestPaidThrough = now; }
+  const closes = l.principalOut <= 0.009 && l.interestBal <= 0.009 && l.penalBal <= 0.009;
+  const roundOff = closes ? r2(left) : 0; // paying the rounded-up closing amount leaves a few paise
+  const txn = { txnId: nextTxnId(l), receiptNo: receiptNo(l), type: closes ? 'closure' : 'payment', at: now, amount, penal, interest, principal, roundOff, mode, ref, by: req.user.id, balanceAfter: closes ? 0 : l.principalOut };
+  l.txns = [...(l.txns || []), txn];
+  if (closes) Object.assign(l, { status: 'closed', closedAt: now, principalOut: 0, interestBal: 0, penalBal: 0 });
+  await servicedSave(l);
+  if (closes) await notify([hoKey(req.user)], 'closed', 'Gold loan repaid', `${l.loanNo} (${l.borrower.name}) at ${l.branchName} is fully repaid. The gold (packet ${l.packetNo}) must be returned within ${RELEASE_DAYS} working days.`, l.bookingId);
+  res.status(201).json({ loan: loanView(l), txn });
+}));
+
+// Renewal or top-up: dues are cleared, the gold is revalued at today's rate, and new terms start today. Needs the borrower's OTP.
+async function renewalQuote(l, s) {
+  const rate = await rateInfo(l.instId, s);
+  if (rate.missing) throw new HttpError(400, 'No gold rate has been set.');
+  const { items, totals } = itemsForLoan({ itemLines: l.items, karat: null }, rate.reference);
+  const st = loanState(l);
+  return { rate: { date: rate.date, latest: rate.latest, avg30: rate.avg30, reference: rate.reference, source: rate.source, stale: rate.stale }, items, totals, securityValue: totals.value, state: st,
+    terms: { interestPct: s.glInterestPct, tenureMonths: s.glTenureMonths, processingFeePct: s.glProcessingFeePct, ltv: [[s.ltvUpTo1, s.ltvPct1], [s.ltvUpTo2, s.ltvPct2], [null, s.ltvPct3]] } };
+}
+app.get('/api/loans/:id/renewal-quote', auth('glo'), wrap(async (req, res) => {
+  const s = await deskSettings(req.user);
+  const l = await loadServicedLoan(req);
+  if (l.status !== 'sanctioned') throw new HttpError(400, 'Only an active loan can be renewed.');
+  const q = await renewalQuote(l, s);
+  res.json({ ...q, eligible: maxLoan(q.securityValue, s, 'bullet', s.glInterestPct, s.glTenureMonths) });
+}));
+app.post('/api/loans/:id/renewal', auth('glo'), wrap(async (req, res) => {
+  const s = await deskSettings(req.user);
+  const l = await loadServicedLoan(req);
+  if (l.status !== 'sanctioned') throw new HttpError(400, 'Only an active loan can be renewed.');
+  const q = await renewalQuote(l, s);
+  const scheme = req.body.scheme === 'monthly_interest' ? 'monthly_interest' : 'bullet';
+  const interestPct = req.body.interestPct === '' || req.body.interestPct == null ? s.glInterestPct : num(req.body.interestPct);
+  const tenureMonths = req.body.tenureMonths === '' || req.body.tenureMonths == null ? s.glTenureMonths : num(req.body.tenureMonths);
+  if (!(interestPct >= 0 && interestPct <= 36)) throw new HttpError(400, 'Interest must be between 0 and 36% a year.');
+  if (!Number.isInteger(tenureMonths) || tenureMonths < 1 || tenureMonths > (scheme === 'bullet' ? 12 : 36)) throw new HttpError(400, scheme === 'bullet' ? 'A bullet repayment loan can run for 1 to 12 months.' : 'Tenure must be 1 to 36 months.');
+  const eligible = maxLoan(q.securityValue, s, scheme, interestPct, tenureMonths);
+  const amount = num(req.body.amount);
+  if (!(amount >= 1000)) throw new HttpError(400, 'The renewed loan must be at least ₹1,000. To close the loan, take a full payment instead.');
+  if (amount > eligible) throw new HttpError(400, `At today's gold rate the loan can be at most ${inr(eligible)} at these terms.`);
+  const dues = r2(q.state.interest + q.state.penal), principalNow = q.state.principal;
+  const topUp = r2(Math.max(0, amount - principalNow)), paydown = r2(Math.max(0, principalNow - amount));
+  const fee = Math.round(topUp * s.glProcessingFeePct / 100);
+  const net = r2(dues + paydown + fee - topUp); // > 0: borrower pays; < 0: paid out to the borrower
+  const pay = net > 0 ? cleanPayMode(req.body, net) : { mode: ['cash', 'account', 'neft'].includes(req.body.mode) ? req.body.mode : 'account', ref: str(req.body.ref).slice(0, 40) };
+  if (net < 0 && pay.mode === 'cash' && -net > 20000) throw new HttpError(400, 'Cash payout is limited to ₹20,000. Choose credit to account or NEFT.');
+  if (amount > 250000 && !l.borrower.pan && l.borrower.kycType !== 'PAN') throw new HttpError(400, 'The borrower\'s PAN is needed for a loan above ₹2.5 lakh. Record it on a new loan.');
+  const g = growth(scheme, interestPct, tenureMonths);
+  l.pending = { type: 'renewal', at: new Date(), amount, scheme, interestPct, tenureMonths, eligible, dues, principalBefore: principalNow, topUp, paydown, processingFee: fee, net, mode: pay.mode, ref: pay.ref,
+    securityValue: q.securityValue, rate: q.rate, items: q.items, totals: q.totals, ltvPct: ltvFor(amount, s), ltvActualPct: Math.round(amount * g / q.securityValue * 10000) / 100, maturityAmount: Math.round(amount * g) };
+  const otp = setPendingOtp(l);
+  await servicedSave(l);
+  res.json({ loan: loanView(l), demoOtp: otp, otpNote: 'SMS is not connected yet, so the OTP is shown here for the demo.' });
+}));
+function setPendingOtp(l) {
+  const otp = String(crypto.randomInt(100000, 1000000));
+  Object.assign(l, { pendingOtpHash: crypto.createHash('sha256').update(`${TOKEN_SECRET}:${l.loanId}:p:${otp}`).digest('hex'), pendingOtpExp: new Date(Date.now() + 10 * 60 * 1000), pendingAttempts: 0 });
+  return otp;
+}
+// Gold release after closure: the GLO checks the seal and the borrower acknowledges by OTP
+app.post('/api/loans/:id/release', auth('glo'), wrap(async (req, res) => {
+  const l = await loadServicedLoan(req);
+  if (l.status !== 'closed') throw new HttpError(400, 'Gold can be released only after the loan is fully repaid.');
+  if (!(req.body.sealIntact === true || req.body.sealIntact === 'true')) throw new HttpError(400, 'Release only if the packet seal is intact and the items match the pledge receipt. Otherwise stop and report it to the branch manager.');
+  l.pending = { type: 'release', at: new Date(), remarks: str(req.body.remarks).slice(0, 200), collectedBy: str(req.body.collectedBy).slice(0, 120) || l.borrower.name };
+  const otp = setPendingOtp(l);
+  await servicedSave(l);
+  res.json({ loan: loanView(l), demoOtp: otp, otpNote: 'SMS is not connected yet, so the OTP is shown here for the demo.' });
+}));
+app.post('/api/loans/:id/pending/otp', auth('glo'), wrap(async (req, res) => {
+  const l = await loadServicedLoan(req);
+  if (!l.pending) throw new HttpError(400, 'Nothing is waiting for the borrower\'s OTP.');
+  const otp = setPendingOtp(l); await servicedSave(l);
+  res.json({ loan: loanView(l), demoOtp: otp, otpNote: 'SMS is not connected yet, so the OTP is shown here for the demo.' });
+}));
+app.delete('/api/loans/:id/pending', auth('glo'), wrap(async (req, res) => {
+  const l = await loadServicedLoan(req);
+  Object.assign(l, { pending: undefined, pendingOtpHash: undefined }); await servicedSave(l);
+  res.json(loanView(l));
+}));
+app.post('/api/loans/:id/pending/confirm', auth('glo'), wrap(async (req, res) => {
+  const l = await loadServicedLoan(req);
+  const p = l.pending;
+  if (!p) throw new HttpError(400, 'Nothing is waiting for the borrower\'s OTP.');
+  if (!l.pendingOtpHash || new Date(l.pendingOtpExp) < new Date()) throw new HttpError(400, 'The OTP has expired. Send a new one.');
+  if ((l.pendingAttempts || 0) >= 5) throw new HttpError(400, 'Too many wrong OTPs. Send a new one.');
+  const otp = String(req.body.otp || '').replace(/\D/g, '');
+  if (crypto.createHash('sha256').update(`${TOKEN_SECRET}:${l.loanId}:p:${otp}`).digest('hex') !== l.pendingOtpHash) { l.pendingAttempts = (l.pendingAttempts || 0) + 1; await l.save(); throw new HttpError(400, `Wrong OTP. ${5 - l.pendingAttempts} tries left.`); }
+  const now = new Date();
+  if (p.type === 'renewal') {
+    if (l.status !== 'sanctioned') throw new HttpError(400, 'The loan is no longer active.');
+    const s = crystallize(l, now);
+    // dues may have grown since the quote (a day passed); the renewal settles them as they stand now
+    const dues = r2(s.interest + s.penal), paydown = r2(Math.max(0, s.principal - p.amount)), topUp = r2(Math.max(0, p.amount - s.principal));
+    const net = r2(dues + paydown + p.processingFee - topUp);
+    l.history = [...(l.history || []), { at: now, amount: l.amount, scheme: l.scheme, interestPct: l.interestPct, tenureMonths: l.tenureMonths, sanctionedAt: l.sanctionedAt, dueDate: l.dueDate, securityValue: l.securityValue, rate: l.rate, ltvActualPct: l.ltvActualPct }];
+    l.txns = [...(l.txns || []), { txnId: nextTxnId(l), receiptNo: receiptNo(l), type: topUp > 0 ? 'topup' : 'renewal', at: now, amount: Math.abs(net), net, penal: s.penal, interest: s.interest, principal: paydown, topUp, processingFee: p.processingFee, mode: p.mode, ref: p.ref, by: req.user.id, balanceAfter: p.amount }];
+    Object.assign(l, { originalAmount: l.originalAmount || l.amount, amount: p.amount, principalOut: p.amount, interestBal: 0, penalBal: 0, accruedTo: now, interestPaidThrough: now, scheme: p.scheme, interestPct: p.interestPct, tenureMonths: p.tenureMonths,
+      sanctionedAt: now, dueDate: addMonths(now, p.tenureMonths), securityValue: p.securityValue, rate: p.rate, items: p.items, totals: p.totals, eligible: p.eligible, ltvPct: p.ltvPct, ltvActualPct: p.ltvActualPct, maturityAmount: p.maturityAmount,
+      processingFee: p.processingFee, renewalCount: (l.renewalCount || 0) + 1, lastRenewedAt: now, otpVerifiedAt: now, notices: [] });
+  } else if (p.type === 'release') {
+    if (l.status !== 'closed') throw new HttpError(400, 'The loan is not in the repaid state.');
+    const wd = workingDaysBetween(l.closedAt, now), late = Math.max(0, wd - RELEASE_DAYS);
+    l.release = { at: now, by: req.user.id, otpVerifiedAt: now, collectedBy: p.collectedBy, remarks: p.remarks, workingDays: wd, delayDays: late, compensation: late * RELEASE_COMP_PER_DAY };
+    Object.assign(l, { status: 'released', releasedAt: now });
+    if (late) await notify([hoKey(req.user)], 'late', 'Gold released late', `${l.loanNo}: gold returned ${late} working day(s) late. Compensation due to the borrower: ${inr(late * RELEASE_COMP_PER_DAY)}.`, l.bookingId);
+  }
+  Object.assign(l, { pending: undefined, pendingOtpHash: undefined, pendingOtpExp: undefined, pendingAttempts: 0 });
+  await servicedSave(l);
+  res.json(loanView(l));
+}));
+// Notices to the borrower (printed and handed over or posted; SMS not connected)
+const NOTICE_KINDS = { reminder: 'Reminder before the due date', overdue: 'Overdue notice', auction: 'Final notice before auction' };
+app.post('/api/loans/:id/notices', auth('glo', 'ho'), wrap(async (req, res) => {
+  const l = await loadServicedLoan(req, { glo: false });
+  if (l.status !== 'sanctioned') throw new HttpError(400, 'Notices are for active loans.');
+  const kind = NOTICE_KINDS[req.body.kind] ? req.body.kind : null;
+  if (!kind) throw new HttpError(400, 'Choose the kind of notice.');
+  const s = loanState(l), now = new Date();
+  if (kind !== 'reminder' && s.dpd === 0) throw new HttpError(400, 'This loan is not overdue.');
+  if (kind === 'auction' && !(l.notices || []).some(n => n.kind === 'overdue')) throw new HttpError(400, 'Send an overdue notice before the final auction notice.');
+  const notice = { noticeId: `N${(l.notices || []).length + 1}`, kind, at: now, by: req.user.id, payable: s.payable, interest: s.interest, penal: s.penal, principal: s.principal, dpd: s.dpd,
+    auctionAfter: kind === 'auction' ? addDays(now, l.noticeDays || 30) : undefined };
+  l.notices = [...(l.notices || []), notice];
+  await servicedSave(l);
+  if (req.user.role === 'glo') await notify([hoKey(req.user)], 'info', NOTICE_KINDS[kind], `${l.loanNo} (${l.borrower.name}, ${l.branchName}): ${NOTICE_KINDS[kind].toLowerCase()} issued, ${inr(s.payable)} due, ${s.dpd} days past due.`, l.bookingId);
+  res.status(201).json({ loan: loanView(l), notice });
+}));
+function addDays(d, n) { return new Date(new Date(d).getTime() + n * 86400000); }
 function addMonths(d, n) { const x = new Date(d); const day = x.getDate(); x.setMonth(x.getMonth() + n); if (x.getDate() < day) x.setDate(0); return x; }
 // Demo: 45 days of 22 karat rates so the loan desk works out of the box (marked "demo"; HO replaces them with real rates)
 async function seedGoldRates(instId) {
