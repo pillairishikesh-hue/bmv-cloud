@@ -319,9 +319,9 @@ window.exportCurrent = () => { if (currentExport) downloadCsv(currentExport.name
 const fmtDate = d => d ? new Date(d).toLocaleString('en-IN', { day: '2-digit', month: 'short', year: 'numeric', hour: '2-digit', minute: '2-digit' }) : '';
 const mins = ms => ms == null || isNaN(ms) ? '—' : ms < 3600000 ? Math.round(ms / 60000) + ' min' : (ms / 3600000).toFixed(1) + ' h';
 const avgMs = (list, a, b) => { const xs = list.filter(x => x[a] && x[b]).map(x => new Date(x[b]) - new Date(x[a])); return xs.length ? xs.reduce((s, x) => s + x, 0) / xs.length : null; };
-const BOOKING_CSV_HEADER = ['Reference ID', 'LAN', 'Customer', 'Booking ID', 'Bank', 'Branch', 'GLO', 'Valuer', 'Agency', 'Status', 'Requested', 'ETA min', 'Arrived', 'Late by min', 'Valuation started', 'Valued', 'Closed', 'Items', 'Gross g', 'Stone g', 'Net g', 'Karat', 'Precious stones', 'Valuation', 'Loan amount', 'Fee', 'Rating', 'Reason'];
+const BOOKING_CSV_HEADER = ['Reference ID', 'LAN', 'Customer', 'Booking ID', 'Bank', 'Branch', 'GLO', 'Valuer', 'Agency', 'Status', 'Requested', 'ETA min', 'Arrived', 'Late by min', 'Valuation started', 'Valued', 'Closed', 'Items', 'Gross g', 'Stone g', 'Net g', 'Karat', 'Precious stones', 'Valuation', 'Loan amount', 'Fee', 'Rating', 'Reason', 'Auction date', 'Auction amount', 'Auction flags'];
 const stonesText = b => (b.preciousStones || []).map(x => `${x.type}${x.weightCt ? ' ' + x.weightCt + ' ct' : ''}`).join('; ');
-const bookingCsvRow = b => [b.refId, b.lan, b.customerName, b.bookingId, b.bankName, branchName(b.branchCode), b.gloName || b.gloId, valuerName(b.valuerSysId), agencyName(b.agencyId), STATUS[b.status] ? STATUS[b.status][0] : b.status, fmtDate(b.requestedAt), b.etaMins, fmtDate(b.arrivedAt), b.lateByMins, fmtDate(b.startedAt), fmtDate(b.valuedAt || b.completedAt), fmtDate(b.closedAt), b.itemCount, b.grossWeightG, b.stoneWeightG, b.netWeightG, b.karat, stonesText(b), b.valuationAmount, b.loanAmount, b.fee, b.rating, b.cancelReason || b.closeReason];
+const bookingCsvRow = b => [b.refId, b.lan, b.customerName, b.bookingId, b.bankName, branchName(b.branchCode), b.gloName || b.gloId, valuerName(b.valuerSysId), agencyName(b.agencyId), STATUS[b.status] ? STATUS[b.status][0] : b.status, fmtDate(b.requestedAt), b.etaMins, fmtDate(b.arrivedAt), b.lateByMins, fmtDate(b.startedAt), fmtDate(b.valuedAt || b.completedAt), fmtDate(b.closedAt), b.itemCount, b.grossWeightG, b.stoneWeightG, b.netWeightG, b.karat, stonesText(b), b.valuationAmount, b.loanAmount, b.fee, b.rating, b.cancelReason || b.closeReason, b.auction ? b.auction.date : '', b.auction ? b.auction.amount : '', b.auction ? (b.auction.flags || []).map(f => AUCTION_FLAG[f] ? AUCTION_FLAG[f][0] : f).join('; ') : ''];
 window.openDoc = async (kind, id, field, label) => {
   try {
     const { dataUrl } = await api(`/docs/${kind}/${encodeURIComponent(id)}/${field}`);
@@ -491,7 +491,7 @@ function table(headers, rows) {
 }
 const C = {
   id: b => `<span class="font-mono text-slate-300">${esc(b.bookingId)}</span><div class="text-[10px] text-slate-500">${time(b.requestedAt)}</div>${b.repeatOf ? `<div class="text-[10px] text-amber-300">Repeat of ${esc(b.repeatOf)}</div>` : ''}`,
-  lan: b => `<span class="font-mono">${esc(b.lan || '—')}</span><div class="text-[10px] font-mono text-slate-500">${esc(b.refId || '')}</div>${b.customerName ? `<div class="text-[10px] text-slate-400">${esc(b.customerName)}</div>` : ''}`,
+  lan: b => `<span class="font-mono">${esc(b.lan || '—')}</span><div class="text-[10px] font-mono text-slate-500">${esc(b.refId || '')}</div>${b.customerName ? `<div class="text-[10px] text-slate-400">${esc(b.customerName)}</div>` : ''}${b.auction ? `<div class="text-[10px] ${(b.auction.flags || []).some(f => ['weight_short', 'purity_low'].includes(f)) ? 'text-red-300' : 'text-amber-300'}">Auctioned${b.auction.date ? ' ' + esc(b.auction.date) : ''}${b.auction.amount != null ? ' · ' + inr(b.auction.amount) : ''}</div>` : ''}`,
   branch: b => esc(branchName(b.branchCode)),
   glo: b => `${esc(b.gloName || b.gloId)}<div class="text-[10px] font-mono text-slate-500">${esc(b.gloId)}</div>`,
   valuer: b => `${esc(valuerName(b.valuerSysId))}<div class="text-[10px] text-slate-500">${esc(agencyName(b.agencyId))}</div>`,
@@ -1007,7 +1007,11 @@ async function viewHoBookings() {
   const shown = applyDateFilter(list);
   $('view').innerHTML = `<div class="card p-5"><h2 class="font-bold mb-3">All bookings</h2>${dateFilterBar(shown, list.length, `all-bookings-${ymd(new Date())}.csv`)}${table(['Booking', 'Branch', 'GLO', 'LAN · Ref ID', 'Valuer', 'Items & weight', 'Status', 'Valuation', 'Loan', 'Fee', 'Rating'], bookingRows(shown, [C.id, C.branch, C.glo, C.lan, C.valuer, C.goods, C.status, C.value, C.loan, C.fee, C.rating]))}</div>`;
 }
+let compSub = 'risk';
+window.showComp = k => { compSub = k; auctionOpen = null; refresh(); };
+const compNav = () => session.role !== 'ho' ? '' : `<div class="flex flex-wrap gap-1 bg-slate-950 p-1 rounded-xl border border-slate-800 text-xs mb-5 w-fit">${[['risk', 'Risk overview'], ['auction', 'Auction reconciliation']].map(([k, l]) => `<button data-comp="${k}" class="btn ${compSub === k ? 'tab-on' : 'text-slate-400 hover:text-white'}" onclick="showComp('${k}')">${l}</button>`).join('')}</div>`;
 async function viewCompliance() {
+  if (session.role === 'ho' && compSub === 'auction') return viewAuction();
   const [a, b] = dateRange(dateFilter);
   const qs = new URLSearchParams(Object.assign({}, a ? { from: a.toISOString() } : {}, b ? { to: b.toISOString() } : {})).toString();
   const [risk, ratings] = await Promise.all([api('/risk' + (qs ? '?' + qs : '')), api('/ratings')]);
@@ -1020,7 +1024,7 @@ async function viewCompliance() {
   const blocked = cache.valuers.filter(v => v.blacklistedBranchCodes?.length);
   const lateRows = risk.late.map(b => `<tr class="border-t border-slate-800"><td>${time(b.requestedAt)}<div class="text-[10px] font-mono text-slate-500">${esc(b.refId)}</div></td><td>${esc(branchName(b.branchCode))}</td><td>${esc(valuerName(b.valuerSysId))}<div class="text-[10px] text-slate-500">${esc(agencyName(b.agencyId))}</div></td><td>${esc(b.etaMins)} min</td><td class="text-amber-300 font-semibold">${esc(b.lateByMins)} min late</td></tr>`).join('');
   const cancelRows = risk.cancellations.map(b => `<tr class="border-t border-slate-800"><td>${time(b.cancelledAt || b.requestedAt)}<div class="text-[10px] font-mono text-slate-500">${esc(b.refId)}</div></td><td>${esc(branchName(b.branchCode))}</td><td>${esc(valuerName(b.valuerSysId))}</td><td>${b.status === 'cancelled_by_valuer' ? 'Valuer' : 'Branch'}${b.noShow ? ' <span class="text-red-300">· no-show</span>' : ''}</td><td class="text-slate-300">${esc(b.cancelReason || '')}</td></tr>`).join('');
-  $('view').innerHTML = `${dateFilterBar([], 0, null, false)}
+  $('view').innerHTML = `${compNav()}${dateFilterBar([], 0, null, false)}
   <div class="grid grid-cols-2 md:grid-cols-4 gap-4 mb-5">${stat('Arrived on time', risk.onTimePct == null ? '—' : risk.onTimePct + '%', `within ${risk.lateGraceMins} min of the promised ETA`)}${stat('Late arrivals', risk.late.length)}${stat('Cancelled by valuers', risk.cancellations.filter(b => b.status === 'cancelled_by_valuer').length, 'after accepting')}${stat('No-shows', risk.cancellations.filter(b => b.noShow).length, 'branch cancelled, valuer did not arrive')}</div>
   <div class="grid grid-cols-2 md:grid-cols-4 gap-4 mb-5">${stat('Nearest valuer picked', risk.nearestPickedPct == null ? '—' : risk.nearestPickedPct + '%', `${risk.rankedCount} bookings checked`)}${stat('Nearest skipped', risk.skipped.length, 'GLO picked someone further away')}${stat('Concentration flags', flaggedCount, `valuers above ${max}% of a branch's cases`)}${stat('Blocked valuer–branch pairs', blocked.reduce((n, v) => n + v.blacklistedBranchCodes.length, 0), `${cache.settings.blockAfterDeclines || 3}+ declines`)}</div>
   <div class="grid lg:grid-cols-2 gap-5 mb-5">
@@ -1043,6 +1047,141 @@ window.regionAreaInput = sel => { const lv = sel.value, box = $('region-area'); 
 window.removeRegion = id => openModal('Remove regional login?', `<form class="space-y-3"><p class="text-sm text-slate-300">${esc(id)} will no longer be able to log in. Nothing else changes.</p><p class="form-err text-xs text-red-400 hidden"></p><button type="submit" class="btn w-full bg-red-600 hover:bg-red-700 py-2.5">Remove login</button></form>`,
   async () => { await api(`/regions/${encodeURIComponent(id)}`, { method: 'DELETE' }); toast('Removed', `${id} removed.`, 'completed'); refresh(); });
 window.zoneForState = sel => { sel.form.zone.value = (cache.geo && cache.geo.zoneOfState[sel.value]) || ''; };
+// ---------- Auction reconciliation (HO, under Risk & compliance) ----------
+const AUCTION_FLAG = {
+  not_found: ['Not in BookMyValuer', 'red'], weight_short: ['Net weight short', 'red'], purity_low: ['Purity lower', 'red'],
+  value_low: ['Auction well below valuation', 'amber'], not_disbursed: ['Not disbursed in BookMyValuer', 'amber'], shortfall: ['Below receivable', 'amber'],
+  multiple: ['Several cases with this LAN', 'slate'], duplicate_in_file: ['Repeated in the file', 'slate'], no_amount: ['No auction amount', 'slate']
+};
+const flagPill = f => { const [l, c] = AUCTION_FLAG[f] || [f, 'slate']; return `<span class="pill text-[10px] ${c === 'red' ? 'text-red-300 border-red-500/40 bg-red-500/10' : c === 'amber' ? 'text-amber-300 border-amber-500/40 bg-amber-500/10' : 'text-slate-300 border-slate-600 bg-slate-800'}">${l}</span>`; };
+// Column names as banks write them (normalised: lower case, letters only) -> our fields
+const AUCTION_ALIAS = {
+  refid: 'refId', ref: 'refId', refno: 'refId', referenceid: 'refId', referenceno: 'refId', referencenumber: 'refId', bmvref: 'refId', bmvrefid: 'refId',
+  lan: 'lan', loanno: 'lan', loannumber: 'lan', loanaccount: 'lan', loanaccountno: 'lan', loanaccountnumber: 'lan', glaccountno: 'lan', accountno: 'lan', loanid: 'lan',
+  applno: 'applNo', applicationno: 'applNo', applicationnumber: 'applNo', appno: 'applNo',
+  auctiondate: 'auctionDate', dateofauction: 'auctionDate', auctionedon: 'auctionDate', auctiondt: 'auctionDate',
+  auctionamount: 'auctionAmount', auctionmoney: 'auctionAmount', auctionreceived: 'auctionAmount', auctionvalue: 'auctionAmount', auctionamountquoted: 'auctionAmount', auctionproceeds: 'auctionAmount', saleamount: 'auctionAmount', saleproceeds: 'auctionAmount', amountrealised: 'auctionAmount', amountrealized: 'auctionAmount', realisedamount: 'auctionAmount', realizedamount: 'auctionAmount', valuederivedfromauction: 'auctionAmount', auctionprice: 'auctionAmount',
+  grosswt: 'grossWeightG', grossweight: 'grossWeightG', grosswtg: 'grossWeightG', grossweightg: 'grossWeightG', grossweightgrams: 'grossWeightG',
+  stonewt: 'stoneWeightG', stoneweight: 'stoneWeightG', stonew: 'stoneWeightG', stonewtg: 'stoneWeightG', stoneweightg: 'stoneWeightG',
+  netwt: 'netWeightG', netweight: 'netWeightG', netwtg: 'netWeightG', netweightg: 'netWeightG', netweightgrams: 'netWeightG', netwtatauction: 'netWeightG',
+  purity: 'purity', puritypct: 'purity', puritypercent: 'purity', purityjeweller: 'purity', purityatauction: 'purity', fineness: 'purity',
+  karat: 'karat', carat: 'karat', kt: 'karat', karatage: 'karat',
+  totalreceivable: 'totalReceivable', receivable: 'totalReceivable', totaldue: 'totalReceivable', amountdue: 'totalReceivable', totaloutstanding: 'totalReceivable', outstanding: 'totalReceivable',
+  lot: 'lot', lotno: 'lot', jeweller: 'buyer', buyer: 'buyer', auctionvendor: 'buyer', auctioneer: 'buyer', bidder: 'buyer', successfulbidder: 'buyer',
+  remarks: 'remarks', remark: 'remarks', comments: 'remarks', customername: 'customerName', customer: 'customerName', borrower: 'customerName', branch: 'branch', branchname: 'branch'
+};
+const AUCTION_TEMPLATE = ['refId', 'lan', 'customerName', 'auctionDate', 'auctionAmount', 'grossWeightG', 'stoneWeightG', 'netWeightG', 'purity', 'totalReceivable', 'lot', 'buyer', 'remarks'];
+let auctionParsed = null, auctionOpen = null, auctionFilter = 'all';
+const anorm = k => String(k).toLowerCase().replace(/[^a-z]/g, '');
+// Find the sheet and the header row (bank sheets often have a title row above the headers)
+function parseAuctionWorkbook(wb) {
+  let best = null;
+  wb.SheetNames.forEach(name => {
+    const grid = XLSX.utils.sheet_to_json(wb.Sheets[name], { header: 1, defval: '', raw: true });
+    for (let r = 0; r < Math.min(20, grid.length); r++) {
+      const fields = grid[r].map(h => AUCTION_ALIAS[anorm(h)] || null);
+      const hasKey = fields.some(f => ['refId', 'lan', 'applNo'].includes(f));
+      const score = new Set(fields.filter(Boolean)).size + (fields.includes('auctionAmount') ? 3 : 0);
+      if (hasKey && (!best || score > best.score)) best = { name, r, fields, grid, score };
+    }
+  });
+  if (!best) throw new Error('No column with a reference ID, LAN or loan number was found. Download the template to see the expected columns.');
+  const rows = [];
+  for (let i = best.r + 1; i < best.grid.length; i++) {
+    const o = { _row: i + 1 };
+    best.grid[i].forEach((v, c) => { const f = best.fields[c]; if (f && v !== '' && v != null) o[f] = v instanceof Date ? ymd(v) : typeof v === 'number' ? v : String(v).trim(); });
+    if (o.refId || o.lan || o.applNo) rows.push(o);
+  }
+  return { sheet: best.name, headerRow: best.r + 1, fields: [...new Set(best.fields.filter(Boolean))], rows };
+}
+window.readAuctionFile = async () => {
+  const file = $('auction-file').files[0], out = $('auction-preview'); if (!file) return;
+  out.textContent = 'Reading the file…';
+  try {
+    await loadXlsx();
+    const wb = XLSX.read(await file.arrayBuffer(), { type: 'array', cellDates: true, sheetRows: 5021 }); // a sheet can claim a million empty rows; read the first 5,000 or so
+    auctionParsed = { fileName: file.name, ...parseAuctionWorkbook(wb) };
+    const p = auctionParsed, missing = ['auctionAmount', 'netWeightG', 'purity'].filter(f => !p.fields.includes(f) && !(f === 'purity' && p.fields.includes('karat')));
+    out.innerHTML = `<div class="mb-2">${p.rows.length} auctioned loans found in sheet "${esc(p.sheet)}" (headers on row ${p.headerRow}). Columns recognised: ${esc(p.fields.join(', '))}.</div>
+      ${missing.length ? `<div class="text-amber-300 mb-2">Not found: ${esc(missing.join(', '))}. The report will leave those comparisons blank.</div>` : ''}
+      ${table(['Row', 'Ref ID', 'LAN', 'Auction date', 'Auction amount', 'Net g', 'Purity'], p.rows.slice(0, 8).map(r => `<tr class="border-t border-slate-800"><td>${r._row}</td><td>${esc(r.refId || '')}</td><td>${esc(r.lan || r.applNo || '')}</td><td>${esc(r.auctionDate || '')}</td><td>${esc(r.auctionAmount ?? '')}</td><td>${esc(r.netWeightG ?? '')}</td><td>${esc(r.purity ?? r.karat ?? '')}</td></tr>`).join(''))}
+      ${p.rows.length > 8 ? '<div class="text-slate-500 mt-1">Showing the first 8.</div>' : ''}
+      <button class="btn bg-emerald-600 hover:bg-emerald-700 mt-3" onclick="matchAuction()">Match ${p.rows.length} rows with BookMyValuer cases</button>`;
+  } catch (e) { auctionParsed = null; out.innerHTML = `<span class="text-red-300">${esc(e.message)}</span>`; }
+};
+window.matchAuction = async () => {
+  const out = $('auction-preview');
+  try { out.firstElementChild.textContent = 'Matching…'; const b = await api('/auctions', { method: 'POST', body: { fileName: auctionParsed.fileName, rows: auctionParsed.rows } });
+    auctionParsed = null; auctionOpen = b.batchId; auctionFilter = 'all'; toast('Report ready', `${b.summary.matched} of ${b.summary.rows} rows matched. ${b.summary.flagged} flagged.`, 'completed'); refresh(); }
+  catch (e) { out.innerHTML = `<span class="text-red-300">${esc(e.message)}</span>`; }
+};
+window.openAuction = id => { auctionOpen = id; auctionFilter = 'all'; refresh(); };
+window.filterAuction = f => { auctionFilter = f; refresh(); };
+window.deleteAuction = id => openModal('Delete this auction report?', `<form class="space-y-3"><p class="text-sm text-slate-300">The report and the auction details it added to cases are removed. You can upload the file again later.</p><p class="form-err text-xs text-red-400 hidden"></p><button type="submit" class="btn w-full bg-red-600 hover:bg-red-700 py-2.5">Delete report</button></form>`,
+  async () => { await api(`/auctions/${encodeURIComponent(id)}`, { method: 'DELETE' }); auctionOpen = null; toast('Deleted', 'Auction report deleted.', 'completed'); refresh(); });
+window.auctionTemplate = () => downloadCsv('auction-upload-template.csv', AUCTION_TEMPLATE, [['REF-261120-0004', 'GL2612345678', 'Customer name (optional)', '2026-12-05', '182500', '24.6', '0.4', '24.2', '91.6', '176000', 'Lot 1', 'Jeweller name', '']]);
+// Demo: an auction sheet made from this lender's own disbursed cases, laid out like a bank's sheet (title row, bank column names)
+window.auctionSample = async () => {
+  await loadXlsx();
+  const list = (await api('/bookings')).filter(b => b.status === 'closed_disbursed' && b.lan && b.netWeightG && b.karat).slice(0, 14);
+  if (!list.length) return toast('No cases', 'There are no disbursed cases with a LAN and karat to build a sample from.', 'rejected');
+  const R = (a, b) => a + Math.random() * (b - a), today = ymd(new Date());
+  const rows = list.map((b, i) => {
+    let net = b.netWeightG * R(0.985, 1.0), purity = b.karat / 24, amount = b.valuationAmount * R(1.0, 1.1), note = '';
+    if (i === 1) { net = b.netWeightG * 0.9; note = 'Weight lower at auction'; }
+    if (i === 2) { purity = (b.karat - 4) / 24; amount = b.valuationAmount * 0.8; note = 'Purity lower at auction'; }
+    if (i === 3) { amount = b.valuationAmount * 0.6; }
+    return ['Lot 1', today, branchName(b.branchCode), b.lan, b.customerName || '', b.grossWeightG, b.stoneWeightG || 0, Math.round(net * 100) / 100, Math.round(purity * 10000) / 10000, Math.round((b.loanAmount || 0) * 1.12), Math.round(amount / 100) * 100, 'Sample Jewellers', note];
+  });
+  rows.push(['Lot 1', today, 'Unknown', 'GL26NOTINBMV', 'Not a BookMyValuer case', 20, 0, 19.5, 0.9167, 120000, 130000, 'Sample Jewellers', '']);
+  const ws = XLSX.utils.aoa_to_sheet([['Auction Compiled Sheet (sample made from your cases)'], ['LOT', 'Date of Auction', 'Branch', 'Loan No.', 'Customer Name', 'Gross Wt.', 'Stone Wt', 'Net wt.', '% purity', 'Total Receivable', 'Auction Money', 'Jeweller', 'Remarks'], ...rows]);
+  const wb = XLSX.utils.book_new(); XLSX.utils.book_append_sheet(wb, ws, 'Data'); XLSX.writeFile(wb, `auction-sample-${today}.xlsx`);
+};
+const g3 = n => n == null ? '—' : `${Math.round(n * 100) / 100} g`, pc = n => n == null ? '—' : `${n}%`;
+const signed = (n, f) => n == null ? '—' : `<span class="${n < 0 ? 'text-red-300' : 'text-emerald-300'}">${n > 0 ? '+' : ''}${f(n)}</span>`;
+const AUCTION_CSV = ['File row', 'Match', 'Flags', 'Reference ID', 'LAN', 'Customer', 'Branch', 'GLO', 'GLO ID', 'Valuer', 'Valuer ID', 'Agency', 'Status in BookMyValuer', 'Requested', 'Valued', 'Disbursed', 'Items', 'Gross g (valued)', 'Stone g (valued)', 'Net g (valued)', 'Karat (valued)', 'Purity % (valued)', 'Valuation', 'Loan amount', 'Rating',
+  'Auction date', 'Gross g (auction)', 'Stone g (auction)', 'Net g (auction)', 'Purity % (auction)', 'Auction amount', 'Total receivable', 'Net weight difference g', 'Net weight difference %', 'Purity difference (points)', 'Auction minus valuation', 'Auction vs valuation %', 'Auction minus loan', 'Shortfall vs receivable', 'Days valued to auction', 'Lot', 'Buyer', 'Remarks'];
+const auctionCsvRow = r => [r.row, r.match === 'matched' ? 'Matched' : 'Not found', r.flags.map(f => (AUCTION_FLAG[f] || [f])[0]).join('; '), r.sysRefId || r.refId, r.sysLan || r.lan, r.customerName || r.fileCustomer, r.branchName || r.fileBranch, r.gloName, r.gloId, r.valuerName, r.valuerSysId, r.agencyName, r.status ? (STATUS[r.status] || [r.status])[0] : '',
+  fmtDate(r.requestedAt), fmtDate(r.valuedAt), fmtDate(r.closedAt), r.itemCount, r.valGrossWeightG, r.valStoneWeightG, r.valNetWeightG, r.karat, r.valPurityPct, r.valuationAmount, r.loanAmount, r.rating,
+  r.auctionDate, r.grossWeightG, r.stoneWeightG, r.netWeightG, r.purityPct, r.amount, r.receivable, r.netDiffG, r.netDiffPct, r.purityDiffPts, r.vsValuation, r.vsValuationPct, r.vsLoan, r.shortfall, r.daysValuedToAuction, r.lot, r.buyer, r.remarks];
+async function viewAuction() {
+  const batches = await api('/auctions');
+  const rep = auctionOpen ? await api(`/auctions/${encodeURIComponent(auctionOpen)}`).catch(() => null) : null;
+  const upload = `<div class="card p-5 mb-5"><div class="font-bold text-sm mb-1">Upload auction results</div>
+    <p class="text-xs text-slate-400 mb-3">Upload the Excel or CSV sheet of loans whose gold was auctioned. Each row needs the BookMyValuer reference ID or the LAN (loan number), and the amount realised at auction. Net weight, purity (% or karat), gross and stone weight, auction date and total receivable are compared when present. Your bank's own column names, such as "Loan No.", "Date of Auction", "Net wt.", "% purity" and "Auction Money", are understood, even with a title row above them.</p>
+    <div class="flex flex-wrap gap-2 items-center"><button class="btn bg-slate-800 hover:bg-slate-700" onclick="auctionTemplate()">Download template</button><button class="btn bg-slate-800 hover:bg-slate-700" onclick="auctionSample()">Download a sample made from your cases</button><input id="auction-file" type="file" accept=".xlsx,.xls,.csv" class="inp text-xs max-w-xs" onchange="readAuctionFile()"></div>
+    <div id="auction-preview" class="text-xs mt-3"></div></div>`;
+  const past = `<div class="card p-5 mb-5"><div class="font-bold text-sm mb-3">Auction reports (${batches.length})</div>${table(['Uploaded', 'File', 'By', 'Rows', 'Matched', 'Not found', 'Flagged', ''], batches.map(b => `<tr class="border-t border-slate-800 ${b.batchId === auctionOpen ? 'bg-blue-500/5' : ''}"><td>${time(b.uploadedAt)}</td><td>${esc(b.fileName)}</td><td class="text-[11px]">${esc(b.uploadedBy || '')}</td><td>${b.summary.rows}</td><td>${b.summary.matched}</td><td class="${b.summary.notFound ? 'text-amber-300' : ''}">${b.summary.notFound}</td><td class="${b.summary.flagged ? 'text-red-300 font-semibold' : ''}">${b.summary.flagged}</td>
+    <td class="text-right whitespace-nowrap"><button class="btn bg-slate-800 hover:bg-slate-700" onclick="openAuction('${esc(b.batchId)}')">Open</button> <button class="btn bg-red-600/20 text-red-300 border border-red-500/30" onclick="deleteAuction('${esc(b.batchId)}')">Delete</button></td></tr>`).join('') || '<tr><td colspan="8" class="text-center text-slate-500 italic py-6">No auction files uploaded yet.</td></tr>')}</div>`;
+  let report = '';
+  if (rep) {
+    const s = rep.summary, t = s.tolerances || {};
+    const filters = [['all', `All (${s.rows})`], ['flagged', `Weight or purity flagged (${s.flagged})`], ['value_low', `Value well below (${s.valueLow})`], ['not_found', `Not found (${s.notFound})`], ['not_disbursed', `Not disbursed (${s.notDisbursed})`], ['shortfall', `Below receivable (${s.shortfallCases})`]];
+    const shown = rep.rows.filter(r => auctionFilter === 'all' || (auctionFilter === 'flagged' ? r.flags.some(f => ['weight_short', 'purity_low'].includes(f)) : r.flags.includes(auctionFilter)));
+    window.auctionCsv = () => downloadCsv(`auction-report-${rep.batchId}.csv`, AUCTION_CSV, shown.map(auctionCsvRow));
+    const rowsHtml = shown.map(r => r.match !== 'matched' ? `<tr class="border-t border-slate-800 bg-red-500/5"><td>${r.row}</td><td><span class="font-mono">${esc(r.lan || '—')}</span><div class="text-[10px] font-mono text-slate-500">${esc(r.refId || '')}</div><div class="text-[10px] text-slate-400">${esc(r.fileCustomer || '')}</div></td><td colspan="5" class="text-slate-400 text-[11px]">No case with this reference ID or LAN in BookMyValuer${r.fileBranch ? ` (file says branch ${esc(r.fileBranch)})` : ''}.</td><td>${esc(r.auctionDate || '')}<div>${r.amount != null ? inr(r.amount) : '—'}</div></td><td></td><td>${r.flags.map(flagPill).join(' ')}</td></tr>`
+      : `<tr class="border-t border-slate-800 ${r.flags.some(f => ['weight_short', 'purity_low'].includes(f)) ? 'bg-red-500/5' : ''}"><td>${r.row}</td>
+        <td><span class="font-mono">${esc(r.sysLan || '—')}</span><div class="text-[10px] font-mono text-slate-500">${esc(r.sysRefId || '')}</div><div class="text-[10px] text-slate-400">${esc(r.customerName || r.fileCustomer || '')}</div></td>
+        <td>${esc(r.branchName)}<div class="text-[10px] text-slate-400">GLO ${esc(r.gloName || '')}</div></td>
+        <td>${esc(r.valuerName)}<div class="text-[10px] text-slate-500">${esc(r.valuerSysId)} · ${esc(r.agencyName)}</div></td>
+        <td class="text-[11px]">Valued ${esc(time(r.valuedAt))}<div>Disbursed ${esc(time(r.closedAt) || '—')}</div>${r.status !== 'closed_disbursed' ? `<div class="text-amber-300">${esc((STATUS[r.status] || [r.status])[0])}</div>` : ''}</td>
+        <td class="text-[11px]">${g3(r.valNetWeightG)} net · ${r.karat ? r.karat + 'K' : '—'}<div class="text-slate-400">${r.itemCount || '—'} items · gross ${g3(r.valGrossWeightG)}</div><div class="font-semibold">${inr(r.valuationAmount)}</div></td>
+        <td class="text-[11px]">Loan ${r.loanAmount ? inr(r.loanAmount) : '—'}${r.receivable != null ? `<div class="text-slate-400">Due ${inr(r.receivable)}</div>` : ''}</td>
+        <td class="text-[11px]">${esc(r.auctionDate || '—')}<div>${g3(r.netWeightG)} net · ${pc(r.purityPct)}</div><div class="font-semibold">${r.amount != null ? inr(r.amount) : '—'}</div></td>
+        <td class="text-[11px]">Net ${signed(r.netDiffG, x => `${Math.round(x * 100) / 100} g`)} ${r.netDiffPct != null ? `(${r.netDiffPct}%)` : ''}<div>Purity ${signed(r.purityDiffPts, x => `${x} pts`)}</div><div>Value ${signed(r.vsValuation, inr)} ${r.vsValuationPct != null ? `(${r.vsValuationPct}%)` : ''}</div>${r.shortfall > 0 ? `<div class="text-amber-300">Short of due ${inr(r.shortfall)}</div>` : ''}</td>
+        <td class="space-y-1">${r.flags.map(flagPill).join(' ') || '<span class="text-emerald-300 text-[11px]">OK</span>'}</td></tr>`).join('');
+    const byV = s.byValuer.map(v => `<tr class="border-t border-slate-800"><td>${esc(v.name)}<div class="text-[10px] text-slate-500">${esc(v.sysId)} · ${esc(v.agencyName)}</div></td><td>${v.cases}</td><td class="${v.weightShort ? 'text-red-300 font-semibold' : ''}">${v.weightShort}</td><td class="${v.purityLow ? 'text-red-300 font-semibold' : ''}">${v.purityLow}</td><td class="${v.valueLow ? 'text-amber-300' : ''}">${v.valueLow}</td><td>${inr(v.valuation)}</td><td>${inr(v.auction)}</td></tr>`).join('');
+    report = `<div class="card p-5 mb-5"><div class="flex flex-wrap justify-between gap-2 items-start mb-4"><div><h3 class="font-bold">Auction report: ${esc(rep.fileName)}</h3><div class="text-[11px] text-slate-400">Uploaded ${esc(fmtDate(rep.uploadedAt))} by ${esc(rep.uploadedBy || '')} · flags when net weight is more than ${esc(t.weightPct)}% lower, purity more than ${esc(t.purityPts)} points lower, or the auction more than ${esc(t.valuePct)}% below the valuation (Onboarding, Settings)</div></div>
+      <div class="flex gap-2"><button class="btn bg-blue-600 hover:bg-blue-700 flex items-center gap-1" onclick="auctionCsv()"><i data-lucide="download" class="w-3.5 h-3.5"></i> Download report (CSV)</button><button class="btn bg-slate-800 hover:bg-slate-700" onclick="openAuction('')">Close</button></div></div>
+      <div class="grid grid-cols-2 md:grid-cols-4 gap-4 mb-4">${stat('Rows matched', `${s.matched} / ${s.rows}`, `${s.notFound} not found in BookMyValuer`)}${stat('Net weight short', s.weightShort, 'auction found less gold than valued')}${stat('Purity lower', s.purityLow, 'auction purity below the valued karat')}${stat('Not disbursed here', s.notDisbursed, 'case not closed as disbursed')}</div>
+      <div class="grid grid-cols-2 md:grid-cols-4 gap-4 mb-4">${stat('Valued at', inr(s.valuationTotal), 'matched cases')}${stat('Loans', inr(s.loanTotal))}${stat('Realised at auction', inr(s.auctionTotal), s.valuationTotal ? `${Math.round(s.auctionTotal * 1000 / s.valuationTotal) / 10}% of valuation` : '')}${stat('Shortfall vs receivable', inr(s.shortfallTotal), `${s.shortfallCases} cases below the amount due`)}</div>
+      <div class="flex flex-wrap gap-1 text-xs mb-3">${filters.map(([k, l]) => `<button class="btn ${auctionFilter === k ? 'tab-on' : 'bg-slate-950 text-slate-400 hover:text-white border border-slate-800'}" onclick="filterAuction('${k}')">${l}</button>`).join('')}</div>
+      <div class="overflow-x-auto">${table(['Row', 'LAN · Ref ID', 'Branch · GLO', 'Valuer', 'Dates', 'At valuation', 'Loan', 'At auction', 'Difference', 'Flags'], rowsHtml || '<tr><td colspan="10" class="text-center text-slate-500 italic py-6">No rows for this filter.</td></tr>')}</div></div>
+      <div class="card p-5 mb-5"><h3 class="font-bold text-sm mb-1">By valuer</h3><p class="text-[11px] text-slate-500 mb-3">Auctioned cases each valuer valued, and how many the auction contradicted. Repeated weight or purity flags for one valuer need a closer look.</p>${table(['Valuer', 'Cases', 'Net weight short', 'Purity lower', 'Value well below', 'Valued at', 'Realised'], byV || '<tr><td colspan="7" class="text-center text-slate-500 italic py-6">No matched cases.</td></tr>')}</div>`;
+  }
+  $('view').innerHTML = compNav() + report + upload + past;
+}
+
 // ---------- Regional office: branches in the area ----------
 async function viewRegionBranches() {
   const all = await api('/bookings');
@@ -1135,6 +1274,10 @@ async function viewOnboarding() {
       <div><label class="lbl">Block a valuer for a branch after this many declines</label><input name="blockAfterDeclines" data-keep type="number" min="1" max="50" class="inp" value="${esc(s.blockAfterDeclines ?? 3)}"></div>
       <div><label class="lbl">Arrival counts as late after the ETA plus (minutes)</label><input name="lateGraceMins" data-keep type="number" min="0" max="240" class="inp" value="${esc(s.lateGraceMins ?? 10)}"></div>
       <div><label class="lbl">Alert head office before an agency contract ends (days)</label><input name="contractAlertDays" data-keep type="number" min="1" max="365" class="inp" value="${esc(s.contractAlertDays ?? 60)}"></div></div>
+    <div><div class="text-[11px] text-slate-400 mb-1">Auction reconciliation: flag a case when the auction finds</div><div class="grid sm:grid-cols-3 gap-3">
+      <div><label class="lbl">Net weight lower than valued by more than (%)</label><input name="auctionWeightTolPct" data-keep type="number" min="0" max="50" step="0.1" class="inp" value="${esc(s.auctionWeightTolPct ?? 2)}"></div>
+      <div><label class="lbl">Purity lower than the valued karat by more than (% points)</label><input name="auctionPurityTolPts" data-keep type="number" min="0" max="50" step="0.1" class="inp" value="${esc(s.auctionPurityTolPts ?? 3)}"></div>
+      <div><label class="lbl">Auction amount below the valuation by more than (%)</label><input name="auctionValueTolPct" data-keep type="number" min="0" max="90" class="inp" value="${esc(s.auctionValueTolPct ?? 20)}"></div></div></div>
     <div><div class="text-[11px] text-slate-400 mb-1">Independent valuers are paid using this grid:</div>${payoutFields(s.independentPayout || {})}</div>
     <p class="form-err text-xs text-red-400 hidden"></p><button class="btn bg-blue-600 hover:bg-blue-700 py-2.5 px-6">Save settings</button></form>`; }
   $('view').innerHTML = nav + body;
@@ -1150,7 +1293,7 @@ async function viewOnboarding() {
       Object.assign(session, { instName: r.name, category: r.category }); try { const saved = JSON.parse(sessionStorage.getItem('bmv_session')); saved.user = session; sessionStorage.setItem('bmv_session', JSON.stringify(saved)); } catch (x) {}
       $('who-sub').textContent = `${session.id} · ${session.instName} (${CATEGORY[session.category]})`; toast('Saved', `${r.name} is set as a ${r.categoryLabel}.`, 'completed'); showSub('settings'); } catch (ex) { err.textContent = ex.message; err.classList.remove('hidden'); } };
   const sf = $('settings-form');
-  if (sf) sf.onsubmit = async e => { e.preventDefault(); const err = sf.querySelector('.form-err'); err.classList.add('hidden'); try { const fd = new FormData(sf); await api('/settings', { method: 'PUT', body: { approvalMode: fd.get('approvalMode'), maxValuerSharePct: fd.get('maxValuerSharePct'), valuerIdPrefix: fd.get('valuerIdPrefix'), agencyIdPrefix: fd.get('agencyIdPrefix'), declineCooldownHours: fd.get('declineCooldownHours'), blockAfterDeclines: fd.get('blockAfterDeclines'), lateGraceMins: fd.get('lateGraceMins'), contractAlertDays: fd.get('contractAlertDays'), independentPayout: readPayout(fd) } }); toast('Saved', 'Settings updated.', 'completed'); refresh(); } catch (ex) { err.textContent = ex.message; err.classList.remove('hidden'); } };
+  if (sf) sf.onsubmit = async e => { e.preventDefault(); const err = sf.querySelector('.form-err'); err.classList.add('hidden'); try { const fd = new FormData(sf); await api('/settings', { method: 'PUT', body: { approvalMode: fd.get('approvalMode'), maxValuerSharePct: fd.get('maxValuerSharePct'), valuerIdPrefix: fd.get('valuerIdPrefix'), agencyIdPrefix: fd.get('agencyIdPrefix'), declineCooldownHours: fd.get('declineCooldownHours'), blockAfterDeclines: fd.get('blockAfterDeclines'), lateGraceMins: fd.get('lateGraceMins'), contractAlertDays: fd.get('contractAlertDays'), auctionWeightTolPct: fd.get('auctionWeightTolPct'), auctionPurityTolPts: fd.get('auctionPurityTolPts'), auctionValueTolPct: fd.get('auctionValueTolPct'), independentPayout: readPayout(fd) } }); toast('Saved', 'Settings updated.', 'completed'); refresh(); } catch (ex) { err.textContent = ex.message; err.classList.remove('hidden'); } };
 }
 window.approveValuer = async id => { try { await api(`/valuers/${encodeURIComponent(id)}/approve`, { method: 'POST' }); toast('Approved', `${valuerName(id)} is now visible to branches.`, 'approved'); refresh(); } catch (e) { toast('Not approved', e.message, 'rejected'); } };
 window.rejectValuer = id => openModal('Reject valuer', `<form class="space-y-3"><div><label class="lbl">Reason (sent to the agency)</label><input name="reason" class="inp" placeholder="e.g. KYC copy unclear" required></div><p class="form-err text-xs text-red-400 hidden"></p><button type="submit" class="btn w-full bg-red-600 hover:bg-red-700 py-2.5">Reject</button></form>`,
