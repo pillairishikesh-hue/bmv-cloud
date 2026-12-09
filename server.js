@@ -71,7 +71,21 @@ const settingsSchema = new mongoose.Schema({
   contractAlertDays: { type: Number, default: 60 }, // warn head office this many days before an agency contract expires
   auctionWeightTolPct: { type: Number, default: 2 }, // auction: flag when the net weight found is this % below the valued net weight
   auctionPurityTolPts: { type: Number, default: 3 }, // auction: flag when the purity found is this many points (%) below the valued karat
-  auctionValueTolPct: { type: Number, default: 20 } // auction: flag when the auction amount is this % below the valuation
+  auctionValueTolPct: { type: Number, default: 20 }, // auction: flag when the auction amount is this % below the valuation
+  // v12 gold loan desk (pledge receipt generated in BookMyValuer; on by default for co-operative banks)
+  loanDeskOn: Boolean,
+  goldRateSource: { type: String, default: 'manual' }, // manual (HO types it in) | feed (fetched from a published rate)
+  goldRateFeed: { type: Object, default: () => ({ url: '', path: '', unit: 'g', purity: '22', headerName: '', headerValue: '' }) },
+  ltvUpTo1: { type: Number, default: 250000 }, ltvPct1: { type: Number, default: 85 }, // RBI 2025 directions: tiered LTV by loan amount
+  ltvUpTo2: { type: Number, default: 500000 }, ltvPct2: { type: Number, default: 80 },
+  ltvPct3: { type: Number, default: 75 },
+  glInterestPct: { type: Number, default: 9.5 }, // % a year, simple interest
+  glPenalPct: { type: Number, default: 2 }, // extra % a year on overdue amounts
+  glProcessingFeePct: { type: Number, default: 0.25 },
+  glTenureMonths: { type: Number, default: 12 },
+  glNoticeDays: { type: Number, default: 30 }, // notice to the borrower before an auction
+  loanNoMode: { type: String, default: 'both' }, // auto | manual | both
+  loanNoPrefix: { type: String, default: 'GL' }
 }, { collection: 'Settings' });
 const Settings = mongoose.model('Settings', settingsSchema);
 
@@ -212,6 +226,8 @@ const bookingSchema = new mongoose.Schema({
   netWeightG: Number,
   karat: Number,
   preciousStones: { type: [{ type: { type: String }, weightCt: Number }], default: [] }, // recorded for audit/auction, not lent against
+  itemLines: { type: Array, default: undefined }, // optional item-by-item valuation: [{ desc, qty, grossG, stoneG, netG, karat }]
+  loanId: String, // gold loan created on the loan desk for this valuation
   closeReason: String, // optional reason for a rejected / not-interested closure
   loanAmount: Number,
   fee: Number, // agency / valuer payout for this case
@@ -253,6 +269,67 @@ const auctionBatchSchema = new mongoose.Schema({
   rows: { type: Array, default: [] }
 }, { collection: 'AuctionBatch' });
 const AuctionBatch = mongoose.model('AuctionBatch', auctionBatchSchema);
+
+// Gold rate per institution per day (22 karat, rupees per gram)
+const goldRateSchema = new mongoose.Schema({
+  key: { type: String, unique: true, required: true }, // instId:YYYY-MM-DD
+  instId: String,
+  date: String, // YYYY-MM-DD (India)
+  rate22: Number,
+  source: String, // manual | feed | demo
+  setBy: String,
+  setAt: { type: Date, default: Date.now }
+}, { collection: 'GoldRate' });
+const GoldRate = mongoose.model('GoldRate', goldRateSchema);
+
+// A gold loan made on the loan desk from a valuation; it produces the application, appraisal certificate, pledge receipt and sanction letter
+const goldLoanSchema = new mongoose.Schema({
+  loanId: { type: String, unique: true, required: true }, // internal ID, e.g. GLN00001
+  loanNo: String, // the lender's loan number (generated or typed in)
+  instId: String,
+  bankName: String,
+  branchCode: String,
+  branchName: String,
+  branchAddress: String,
+  gloId: String,
+  gloName: String,
+  bookingId: String,
+  refId: String,
+  valuerSysId: String,
+  valuerName: String,
+  agencyName: String,
+  valuedAt: Date,
+  status: { type: String, default: 'draft' }, // draft | sanctioned | cancelled
+  borrower: { type: Object, default: () => ({}) },
+  items: { type: Array, default: [] },
+  totals: { type: Object, default: () => ({}) },
+  rate: { type: Object, default: () => ({}) }, // { date, latest, avg30, reference, source }
+  securityValue: Number, // lower of the rate-based value and the valuer's valuation
+  valuerValuation: Number,
+  scheme: String, // bullet | monthly_interest
+  amount: Number,
+  interestPct: Number,
+  penalPct: Number,
+  tenureMonths: Number,
+  processingFee: Number,
+  ltvPct: Number, // permitted LTV for this amount
+  ltvActualPct: Number, // amount (with interest to maturity for bullet loans) as % of the security value
+  eligible: Number,
+  maturityAmount: Number,
+  disbursalMode: String, // cash | account | neft
+  packetNo: String,
+  noticeDays: Number,
+  otpHash: String,
+  otpExpiresAt: Date,
+  otpAttempts: { type: Number, default: 0 },
+  otpVerifiedAt: Date,
+  createdAt: { type: Date, default: Date.now },
+  sanctionedAt: Date,
+  dueDate: Date,
+  cancelledAt: Date,
+  cancelReason: String
+}, { collection: 'GoldLoan' });
+const GoldLoan = mongoose.model('GoldLoan', goldLoanSchema);
 
 const eventSchema = new mongoose.Schema({
   audience: [String], // e.g. "glo:GLO101", "valuer:VAL001", "agency:AG01", "ho"
@@ -356,6 +433,7 @@ function fileField(v, label) {
 async function getSettings(instId = DEFAULT_INST) {
   let s = await Settings.findOne({ key: instId });
   if (!s) s = await Settings.create({ key: instId, independentPayout: { mode: 'per_case', disbursedPerCase: 350, notInterestedPerCase: 150 } });
+  if (s.loanDeskOn == null) { const inst = await Institution.findOne({ instId }); s.loanDeskOn = !!(inst && inst.category === 'coop'); await s.save(); }
   return s;
 }
 // ---------- Which institution / area a logged-in user may see ----------
@@ -539,7 +617,15 @@ app.delete('/api/regions/:id', auth('ho'), wrap(async (req, res) => {
 app.get('/api/geo', auth(), (req, res) => res.json({ zones: ZONES, zoneOfState: ZONE_OF_STATE, levels: LEVEL_LABEL }));
 
 // ---------- Settings ----------
-app.get('/api/settings', auth(), wrap(async (req, res) => res.json(await getSettings(instOf(req.user)))));
+app.get('/api/settings', auth(), wrap(async (req, res) => res.json(publicSettings(await getSettings(instOf(req.user)), req.user))));
+const MASK = '••••••';
+function publicSettings(s, u) {
+  const o = s.toObject ? s.toObject() : { ...s };
+  const f = { ...(o.goldRateFeed || {}) };
+  if (u.role !== 'ho') { o.goldRateFeed = { url: f.url ? 'configured' : '' }; } else if (f.headerValue) f.headerValue = MASK;
+  if (u.role === 'ho') o.goldRateFeed = f;
+  return o;
+}
 app.put('/api/settings', auth('ho'), wrap(async (req, res) => {
   const s = await getSettings(instOf(req.user));
   const b = req.body;
@@ -556,8 +642,30 @@ app.put('/api/settings', auth('ho'), wrap(async (req, res) => {
   setNum('auctionWeightTolPct', 'Auction weight tolerance (%)', 0, 50);
   setNum('auctionPurityTolPts', 'Auction purity tolerance (points)', 0, 50);
   setNum('auctionValueTolPct', 'Auction value tolerance (%)', 0, 90);
+  if (b.loanDeskOn != null) s.loanDeskOn = b.loanDeskOn === true || b.loanDeskOn === 'true' || b.loanDeskOn === 'on';
+  if (b.goldRateSource) s.goldRateSource = b.goldRateSource === 'feed' ? 'feed' : 'manual';
+  if (b.goldRateFeed) {
+    const f = b.goldRateFeed, old = s.goldRateFeed || {};
+    const url = str(f.url);
+    if (url) { checkFeedUrl(url); }
+    s.goldRateFeed = { url, path: str(f.path).slice(0, 100), unit: f.unit === '10g' ? '10g' : 'g', purity: f.purity === '24' ? '24' : '22',
+      headerName: str(f.headerName).replace(/[^A-Za-z0-9-]/g, '').slice(0, 40), headerValue: f.headerValue === MASK ? old.headerValue || '' : str(f.headerValue).slice(0, 300) };
+    s.markModified && s.markModified('goldRateFeed');
+  }
+  if (s.goldRateSource === 'feed' && !(s.goldRateFeed && s.goldRateFeed.url)) throw new HttpError(400, 'Enter the rate feed URL, or keep the gold rate as typed in by head office.');
+  setNum('ltvUpTo1', 'LTV band 1 up to (₹)', 1000, 100000000);
+  setNum('ltvUpTo2', 'LTV band 2 up to (₹)', 1000, 100000000);
+  setNum('ltvPct1', 'LTV band 1 (%)', 1, 90); setNum('ltvPct2', 'LTV band 2 (%)', 1, 90); setNum('ltvPct3', 'LTV above band 2 (%)', 1, 90);
+  if (s.ltvUpTo2 <= s.ltvUpTo1) throw new HttpError(400, 'LTV band 2 must end above band 1.');
+  setNum('glInterestPct', 'Interest rate (% a year)', 0, 36);
+  setNum('glPenalPct', 'Penal interest (% a year)', 0, 24);
+  setNum('glProcessingFeePct', 'Processing fee (%)', 0, 5);
+  setNum('glTenureMonths', 'Default tenure (months)', 1, 36);
+  setNum('glNoticeDays', 'Auction notice (days)', 7, 180);
+  if (b.loanNoMode) s.loanNoMode = ['auto', 'manual', 'both'].includes(b.loanNoMode) ? b.loanNoMode : 'both';
+  if (b.loanNoPrefix != null && b.loanNoPrefix !== '') s.loanNoPrefix = String(b.loanNoPrefix).replace(/[^A-Za-z0-9]/g, '').toUpperCase().slice(0, 8) || 'GL';
   await s.save();
-  res.json(s);
+  res.json(publicSettings(s, req.user));
 }));
 
 // ---------- Directory ----------
@@ -823,8 +931,12 @@ app.get('/api/bookings', auth(), wrap(async (req, res) => {
   const [glos, branches] = await Promise.all([GloUser.find({ employeeId: { $in: [...new Set(rows.map(b => b.gloId))] } }).select('employeeId fullName').lean(), Branch.find({ branchCode: { $in: [...new Set(rows.map(b => b.branchCode))] } }).select('branchCode bankName').lean()]);
   const gloName = Object.fromEntries(glos.map(g => [g.employeeId, g.fullName]));
   const bankName = Object.fromEntries(branches.map(b => [b.branchCode, b.bankName || u.instName || DEMO_BANK]));
-  res.json(rows.map(b => ({ ...b, gloName: gloName[b.gloId] || b.gloId, bankName: bankName[b.branchCode] || DEMO_BANK })));
+  // valuers: flag cases whose lender runs the gold loan desk, so the valuation is taken item by item
+  const desk = {};
+  if (u.role === 'valuer') for (const inst of new Set(rows.filter(b => ACTIVE_FOR_DESK.includes(b.status)).map(b => b.instId || DEFAULT_INST))) desk[inst] = !!(await getSettings(inst)).loanDeskOn;
+  res.json(rows.map(b => ({ ...b, gloName: gloName[b.gloId] || b.gloId, bankName: bankName[b.branchCode] || DEMO_BANK, loanDesk: desk[b.instId || DEFAULT_INST] || undefined })));
 }));
+const ACTIVE_FOR_DESK = ['requested', 'accepted', 'arrived', 'in_progress'];
 
 app.post('/api/bookings', auth('glo'), wrap(async (req, res) => {
   const { valuerSysId, lan, repeatOf, customerName } = req.body;
@@ -930,7 +1042,12 @@ app.post('/api/bookings/:id/complete', auth('valuer'), wrap(async (req, res) => 
     .map(x => ({ type: String(x.type || '').trim().slice(0, 40), weightCt: x.weightCt === '' || x.weightCt == null ? null : num(x.weightCt) })).filter(x => x.type && x.type !== 'None');
   if (stones.some(x => x.weightCt != null && !(x.weightCt > 0 && x.weightCt < 1000))) return res.status(400).json({ message: 'Precious stone weight must be in carats, more than 0.' });
   const net = Math.round((gross - stone) * 1000) / 1000;
-  Object.assign(b, { status: 'valued', valuationAmount: amount, itemCount: items, grossWeightG: gross, stoneWeightG: stone, netWeightG: net, karat, preciousStones: stones, valuedAt: new Date() });
+  const lines = cleanItemLines(req.body.itemLines);
+  if (lines) {
+    const sum = k => Math.round(lines.reduce((t, x) => t + x[k], 0) * 1000) / 1000;
+    if (sum('qty') !== items || Math.abs(sum('grossG') - gross) > 0.001 || Math.abs(sum('stoneG') - stone) > 0.001) throw new HttpError(400, 'The item-wise lines must add up to the number of items, gross weight and stone weight.');
+  }
+  Object.assign(b, { status: 'valued', valuationAmount: amount, itemCount: items, grossWeightG: gross, stoneWeightG: stone, netWeightG: net, karat, preciousStones: stones, itemLines: lines || undefined, valuedAt: new Date() });
   await b.save();
   await Valuer.updateOne({ sysId: b.valuerSysId }, { status: 'available' });
   await notify([`glo:${b.gloId}`, b.agencyId && `agency:${b.agencyId}`, hoKey(req.user)], 'completed', 'Valuation submitted',
@@ -940,8 +1057,13 @@ app.post('/api/bookings/:id/complete', auth('valuer'), wrap(async (req, res) => 
 // GLO closes the case: disbursed (with loan amount) or customer not interested. LAN is required here.
 app.post('/api/bookings/:id/close', auth('glo'), wrap(async (req, res) => {
   const b = await loadForGlo(req);
+  if (b.loanId && (await GoldLoan.findOne({ loanId: b.loanId, status: { $ne: 'cancelled' } }))) throw new HttpError(400, `A gold loan (${b.loanId}) is being made for this case on the loan desk. Finish or cancel it there.`);
+  res.json(await closeBooking(b, req.user, req.body));
+}));
+async function closeBooking(b, user, body) {
   if (b.status !== 'valued') throw new HttpError(400, 'Only a valued case can be closed.');
-  const outcome = ['not_interested', 'rejected'].includes(req.body.outcome) ? req.body.outcome : 'disbursed';
+  const outcome = ['not_interested', 'rejected'].includes(body.outcome) ? body.outcome : 'disbursed';
+  const req = { body, user };
   const lan = String(req.body.lan || b.lan || '').trim();
   if (!lan) throw new HttpError(400, 'Enter the loan account or application number (LAN) to close the case.');
   const loanAmount = outcome === 'disbursed' ? num(req.body.loanAmount) : null;
@@ -954,8 +1076,8 @@ app.post('/api/bookings/:id/close', auth('glo'), wrap(async (req, res) => {
   await b.save();
   await notify([`valuer:${b.valuerSysId}`, b.agencyId && `agency:${b.agencyId}`, hoKey(req.user)], 'closed', 'Case closed',
     `${req.user.name} closed ${tag(b)}: ${outcome === 'disbursed' ? `loan of ${inr(loanAmount)} disbursed` : outcome === 'rejected' ? 'loan rejected by the bank' : 'customer not interested'}. Fee ${inr(fee)}.`, b.bookingId);
-  res.json(b);
-}));
+  return b;
+}
 app.post('/api/bookings/:id/rate', auth('glo'), wrap(async (req, res) => {
   const b = await loadForGlo(req);
   if (!DONE.includes(b.status) && !(b.status === 'cancelled_by_glo' && b.noShow)) return res.status(400).json({ message: 'You can rate only after the valuation is done.' });
@@ -1255,6 +1377,300 @@ app.delete('/api/auctions/:id', auth('ho'), wrap(async (req, res) => {
   res.json({ ok: true });
 }));
 
+// ---------- Gold loan desk (v12): gold rate, eligibility, loan, OTP, sanction ----------
+const istDay = (d = new Date()) => new Date(d.getTime() + IST_MS).toISOString().slice(0, 10);
+const roundTo = (n, step) => Math.floor(n / step) * step;
+function cleanItemLines(v) {
+  if (!Array.isArray(v) || !v.length) return null;
+  if (v.length > 30) throw new HttpError(400, 'Up to 30 item lines.');
+  return v.map((x, i) => {
+    const desc = str(x.desc).slice(0, 60), qty = num(x.qty), grossG = num(x.grossG), stoneG = x.stoneG === '' || x.stoneG == null ? 0 : num(x.stoneG);
+    const karat = x.karat === '' || x.karat == null ? null : num(x.karat);
+    if (!desc) throw new HttpError(400, `Item line ${i + 1}: enter what the item is (e.g. chain, bangle).`);
+    if (!(qty >= 1) || !Number.isInteger(qty)) throw new HttpError(400, `Item line ${i + 1}: number of pieces must be 1 or more.`);
+    if (!(grossG > 0)) throw new HttpError(400, `Item line ${i + 1}: enter the gross weight.`);
+    if (isNaN(stoneG) || stoneG < 0 || stoneG >= grossG) throw new HttpError(400, `Item line ${i + 1}: stone weight must be less than the gross weight.`);
+    if (karat != null && !(karat >= 1 && karat <= 24)) throw new HttpError(400, `Item line ${i + 1}: karat must be between 1 and 24.`);
+    return { desc, qty, grossG, stoneG, netG: Math.round((grossG - stoneG) * 1000) / 1000, karat };
+  });
+}
+function checkFeedUrl(url) {
+  let u; try { u = new URL(url); } catch (e) { throw new HttpError(400, 'The rate feed URL is not valid.'); }
+  if (u.protocol !== 'https:') throw new HttpError(400, 'The rate feed URL must start with https://');
+  const h = u.hostname.toLowerCase();
+  if (h === 'localhost' || h.endsWith('.local') || h.endsWith('.internal') || /^(127\.|10\.|0\.|169\.254\.|192\.168\.|172\.(1[6-9]|2\d|3[01])\.)/.test(h) || h.includes(':')) throw new HttpError(400, 'The rate feed must be a public internet address.');
+  return u;
+}
+const feedTries = new Map(); // instId -> time of the last automatic fetch attempt
+async function fetchFeedRate(instId, s, by = 'auto') {
+  const f = s.goldRateFeed || {};
+  if (!f.url) throw new HttpError(400, 'No rate feed URL is set (Onboarding, Settings, Gold loan desk).');
+  checkFeedUrl(f.url);
+  const headers = { Accept: 'application/json, text/plain;q=0.9, */*;q=0.5' };
+  if (f.headerName && f.headerValue) headers[f.headerName] = f.headerValue;
+  let r;
+  try { r = await fetch(f.url, { headers, redirect: 'error', signal: AbortSignal.timeout(8000) }); } catch (e) { throw new HttpError(502, `The rate feed could not be reached (${e.name === 'TimeoutError' ? 'timed out' : e.message}).`); }
+  if (!r.ok) throw new HttpError(502, `The rate feed answered with HTTP ${r.status}.`);
+  const text = (await r.text()).slice(0, 200000);
+  let value;
+  if (f.path) {
+    let data; try { data = JSON.parse(text); } catch (e) { throw new HttpError(502, 'The rate feed did not return JSON, so the field path cannot be read.'); }
+    value = f.path.replace(/\[(\d+)\]/g, '.$1').split('.').filter(Boolean).reduce((o, k) => (o == null ? undefined : o[k]), data);
+  } else {
+    const m = /\d[\d,]*(\.\d+)?/.exec(text); value = m && m[0];
+  }
+  let rate = num(value);
+  if (!(rate > 0)) throw new HttpError(502, `No number was found in the rate feed${f.path ? ` at "${f.path}"` : ''}.`);
+  if (f.unit === '10g') rate /= 10;
+  if (f.purity === '24') rate = rate * 916 / 999;
+  rate = Math.round(rate * 100) / 100;
+  if (!(rate >= 1000 && rate <= 100000)) throw new HttpError(502, `The rate feed gave ₹${rate} per gram of 22 karat, which looks wrong. Check the unit and purity settings.`);
+  return saveRate(instId, istDay(), rate, 'feed', by);
+}
+async function saveRate(instId, date, rate22, source, by) {
+  const key = `${instId}:${date}`;
+  let doc = await GoldRate.findOne({ key });
+  if (!doc) return GoldRate.create({ key, instId, date, rate22, source, setBy: by });
+  Object.assign(doc, { rate22, source, setBy: by, setAt: new Date() });
+  await doc.save();
+  return doc;
+}
+// The reference rate for lending: the lower of the latest rate and the average of the last 30 days (RBI 2025 directions)
+async function rateInfo(instId, s, allowFetch = true) {
+  const today = istDay();
+  if (allowFetch && s.goldRateSource === 'feed' && s.goldRateFeed && s.goldRateFeed.url && !(await GoldRate.findOne({ key: `${instId}:${today}` }))) {
+    const last = feedTries.get(instId) || 0;
+    if (Date.now() - last > 30 * 60 * 1000) { feedTries.set(instId, Date.now()); try { await fetchFeedRate(instId, s); } catch (e) { console.log('Gold rate feed failed:', e.message); } }
+  }
+  const from = istDay(new Date(Date.now() - 30 * 86400000));
+  const rows = (await GoldRate.find({ instId }).sort({ date: -1 }).limit(60).lean()).filter(r => r.date <= today);
+  const latest = rows[0];
+  if (!latest) return { missing: true, history: [] };
+  const window = rows.filter(r => r.date > from);
+  const avg30 = window.length ? Math.round(window.reduce((t, r) => t + r.rate22, 0) / window.length * 100) / 100 : latest.rate22;
+  return { date: latest.date, latest: latest.rate22, avg30, reference: Math.min(latest.rate22, avg30), source: latest.source, setBy: latest.setBy, stale: latest.date !== today, days: window.length, history: rows.slice(0, 30) };
+}
+function ltvFor(amount, s) { return amount <= s.ltvUpTo1 ? s.ltvPct1 : amount <= s.ltvUpTo2 ? s.ltvPct2 : s.ltvPct3; }
+const growth = (scheme, interestPct, months) => scheme === 'bullet' ? 1 + interestPct / 100 * months / 12 : 1;
+// Largest loan within the tiered LTV; for bullet loans the LTV is on principal plus interest to maturity
+function maxLoan(value, s, scheme, interestPct, months) {
+  const g = growth(scheme, interestPct, months);
+  const tiers = [[0, s.ltvUpTo1, s.ltvPct1], [s.ltvUpTo1, s.ltvUpTo2, s.ltvPct2], [s.ltvUpTo2, Infinity, s.ltvPct3]];
+  let best = 0;
+  for (const [lo, hi, pct] of tiers) { const p = Math.min(hi, value * pct / 100 / g); if (p > lo) best = Math.max(best, p); }
+  return roundTo(best, 100);
+}
+function itemsForLoan(b, rate) {
+  const src = b.itemLines && b.itemLines.length ? b.itemLines : [{ desc: 'Gold ornaments (as valued)', qty: b.itemCount || 1, grossG: b.grossWeightG, stoneG: b.stoneWeightG || 0, netG: b.netWeightG, karat: b.karat }];
+  const items = src.map(x => { const k = x.karat || b.karat || 22; return { ...x, karatUsed: k, karatAssumed: !(x.karat || b.karat), value: Math.round(x.netG * rate * k / 22) }; });
+  const sum = k => Math.round(items.reduce((t, x) => t + (x[k] || 0), 0) * 1000) / 1000;
+  return { items, totals: { qty: sum('qty'), grossG: sum('grossG'), stoneG: sum('stoneG'), netG: sum('netG'), value: Math.round(sum('value')) } };
+}
+async function deskSettings(u) {
+  const s = await getSettings(instOf(u));
+  if (!s.loanDeskOn) throw new HttpError(400, 'The gold loan desk is not switched on for your institution (HO: Onboarding, Settings).');
+  return s;
+}
+async function loanQuote(b, s) {
+  const rate = await rateInfo(b.instId, s);
+  if (rate.missing) throw new HttpError(400, 'No gold rate has been set yet. Head office must enter today\'s 22 karat rate (Gold loans tab).');
+  const { items, totals } = itemsForLoan(b, rate.reference);
+  const securityValue = Math.min(totals.value, b.valuationAmount || totals.value);
+  return { rate: { date: rate.date, latest: rate.latest, avg30: rate.avg30, reference: rate.reference, source: rate.source, stale: rate.stale }, items, totals, securityValue, valuerValuation: b.valuationAmount };
+}
+const LOAN_PURPOSES = ['Agriculture', 'Business', 'Education', 'Medical', 'Housing repair', 'Personal / family', 'Other'];
+const KYC_TYPES = ['Aadhaar', 'PAN', 'Voter ID', 'Passport', 'Driving licence'];
+function cleanBorrower(x = {}) {
+  const b = {
+    name: str(x.name).slice(0, 120), relative: str(x.relative).slice(0, 120), dob: str(x.dob).slice(0, 10), gender: ['F', 'M', 'O'].includes(x.gender) ? x.gender : '',
+    mobile: String(x.mobile || '').replace(/\D/g, '').slice(-10), address: str(x.address).slice(0, 300), occupation: str(x.occupation).slice(0, 80),
+    kycType: KYC_TYPES.includes(x.kycType) ? x.kycType : '', kycNo: str(x.kycNo).toUpperCase().replace(/\s+/g, ''), pan: str(x.pan).toUpperCase().replace(/\s+/g, ''),
+    nomineeName: str(x.nomineeName).slice(0, 120), nomineeRelation: str(x.nomineeRelation).slice(0, 40), purpose: LOAN_PURPOSES.includes(x.purpose) ? x.purpose : '',
+    ownershipDeclared: x.ownershipDeclared === true || x.ownershipDeclared === 'true' || x.ownershipDeclared === 'on'
+  };
+  if (!b.name) throw new HttpError(400, 'Enter the borrower\'s name.');
+  if (!/^[6-9]\d{9}$/.test(b.mobile)) throw new HttpError(400, 'Enter a valid 10-digit mobile number for the OTP.');
+  if (!b.address) throw new HttpError(400, 'Enter the borrower\'s address.');
+  if (!b.kycType) throw new HttpError(400, 'Choose the KYC document.');
+  if (b.kycType === 'Aadhaar') {
+    const d = b.kycNo.replace(/\D/g, '');
+    if (d.length === 12) b.kycNo = 'XXXX-XXXX-' + d.slice(-4); // only the last 4 digits are kept
+    else if (!/^X{4}-X{4}-\d{4}$/.test(b.kycNo)) throw new HttpError(400, 'Enter the 12-digit Aadhaar number (only the last 4 digits are stored).');
+  } else if (!/^[A-Z0-9\/-]{5,20}$/.test(b.kycNo)) throw new HttpError(400, `Enter the ${b.kycType} number.`);
+  if (b.kycType === 'PAN' && !/^[A-Z]{5}\d{4}[A-Z]$/.test(b.kycNo)) throw new HttpError(400, 'The PAN is not in the right format (e.g. ABCDE1234F).');
+  if (b.pan && !/^[A-Z]{5}\d{4}[A-Z]$/.test(b.pan)) throw new HttpError(400, 'The PAN is not in the right format (e.g. ABCDE1234F).');
+  if (b.dob && isNaN(new Date(b.dob))) throw new HttpError(400, 'Date of birth is not a valid date.');
+  if (!b.purpose) throw new HttpError(400, 'Choose the purpose of the loan.');
+  if (!b.ownershipDeclared) throw new HttpError(400, 'The borrower must declare that the ornaments are their own.');
+  return b;
+}
+async function checkLoanNo(loanNo, instId, exceptLoanId) {
+  if (!/^[A-Za-z0-9\/-]{3,30}$/.test(loanNo)) throw new HttpError(400, 'Loan number: 3 to 30 letters, digits, "/" or "-".');
+  const clash = await GoldLoan.findOne({ instId, loanNo, status: { $ne: 'cancelled' }, loanId: { $ne: exceptLoanId || '' } });
+  if (clash) throw new HttpError(400, `Loan number ${loanNo} is already used (${clash.loanId}).`);
+  if (await Booking.findOne({ instId, lan: loanNo, status: 'closed_disbursed', loanId: { $ne: exceptLoanId || '' } })) throw new HttpError(400, `Loan number ${loanNo} is already used on a disbursed case.`);
+}
+async function nextLoanNo(s, instId) {
+  const prefix = (s.loanNoPrefix || 'GL') + istDay().slice(2, 4);
+  const docs = await GoldLoan.find({ instId, loanNo: new RegExp('^' + prefix + '\\d{5}$') }).select('loanNo').lean();
+  const max = docs.reduce((m, d) => Math.max(m, parseInt(d.loanNo.slice(prefix.length), 10) || 0), 0);
+  return prefix + String(max + 1).padStart(5, '0');
+}
+// Fill a loan from the request: borrower, terms, eligibility. Throws when something is wrong.
+async function buildLoan(loan, b, s, body) {
+  const q = await loanQuote(b, s);
+  const scheme = body.scheme === 'monthly_interest' ? 'monthly_interest' : 'bullet';
+  const interestPct = body.interestPct === '' || body.interestPct == null ? s.glInterestPct : num(body.interestPct);
+  const tenureMonths = body.tenureMonths === '' || body.tenureMonths == null ? s.glTenureMonths : num(body.tenureMonths);
+  if (!(interestPct >= 0 && interestPct <= 36)) throw new HttpError(400, 'Interest must be between 0 and 36% a year.');
+  if (!Number.isInteger(tenureMonths) || tenureMonths < 1 || tenureMonths > (scheme === 'bullet' ? 12 : 36)) throw new HttpError(400, scheme === 'bullet' ? 'A bullet repayment loan can run for 1 to 12 months.' : 'Tenure must be 1 to 36 months.');
+  const eligible = maxLoan(q.securityValue, s, scheme, interestPct, tenureMonths);
+  const amount = num(body.amount);
+  if (!(amount >= 1000)) throw new HttpError(400, 'Enter a loan amount of at least ₹1,000.');
+  if (amount > eligible) throw new HttpError(400, `The loan can be at most ${inr(eligible)} on this gold at these terms.`);
+  const disbursalMode = ['cash', 'account', 'neft'].includes(body.disbursalMode) ? body.disbursalMode : 'account';
+  if (disbursalMode === 'cash' && amount > 20000) throw new HttpError(400, 'Cash disbursal is limited to ₹20,000. Choose credit to account or NEFT.');
+  const packetNo = str(body.packetNo).slice(0, 30);
+  if (!packetNo) throw new HttpError(400, 'Enter the packet / seal number of the sealed gold packet.');
+  const borrower = cleanBorrower(body.borrower || {});
+  if (amount > 250000 && !borrower.pan && borrower.kycType !== 'PAN') throw new HttpError(400, 'Enter the borrower\'s PAN for a loan above ₹2.5 lakh.');
+  let loanNo = str(body.loanNo).toUpperCase();
+  if (s.loanNoMode === 'auto') loanNo = loan.loanNo && loan.status === 'sanctioned' ? loan.loanNo : '';
+  if (s.loanNoMode === 'manual' && !loanNo) throw new HttpError(400, 'Enter the loan number from your register.');
+  if (loanNo) await checkLoanNo(loanNo, b.instId, loan.loanId);
+  const g = growth(scheme, interestPct, tenureMonths);
+  Object.assign(loan, {
+    borrower, items: q.items, totals: q.totals, rate: q.rate, securityValue: q.securityValue, valuerValuation: q.valuerValuation,
+    scheme, amount, interestPct, tenureMonths, penalPct: s.glPenalPct, processingFee: Math.round(amount * s.glProcessingFeePct / 100), ltvPct: ltvFor(amount, s),
+    ltvActualPct: Math.round(amount * g / q.securityValue * 10000) / 100, eligible, maturityAmount: Math.round(amount * g), disbursalMode, packetNo, noticeDays: s.glNoticeDays,
+    loanNo: loanNo || undefined
+  });
+  return loan;
+}
+function newOtp(loan) {
+  const otp = String(crypto.randomInt(100000, 1000000));
+  loan.otpHash = crypto.createHash('sha256').update(`${TOKEN_SECRET}:${loan.loanId}:${otp}`).digest('hex');
+  loan.otpExpiresAt = new Date(Date.now() + 10 * 60 * 1000); loan.otpAttempts = 0;
+  return otp;
+}
+const otpOut = (loan, otp) => ({ ...loan, demoOtp: otp, otpNote: 'SMS is not connected yet, so the OTP is shown here for the demo.' });
+const loanOut = l => { const o = l.toObject ? l.toObject() : { ...l }; delete o.otpHash; delete o._id; delete o.__v; return o; };
+async function loanFilter(u) {
+  if (u.role === 'glo') return { branchCode: u.branchCode };
+  if (u.role === 'region') return { branchCode: { $in: await regionBranchCodes(u) } };
+  return inInst(u);
+}
+async function loadLoan(req) {
+  const l = await GoldLoan.findOne({ loanId: req.params.id, ...(await loanFilter(req.user)) });
+  if (!l) throw new HttpError(404, 'Gold loan not found.');
+  return l;
+}
+
+app.get('/api/goldrate', auth(), wrap(async (req, res) => {
+  const s = await getSettings(instOf(req.user));
+  res.json({ ...(await rateInfo(instOf(req.user), s, true)), source: s.goldRateSource, today: istDay() });
+}));
+app.put('/api/goldrate', auth('ho'), wrap(async (req, res) => {
+  const rate = num(req.body.rate22), date = str(req.body.date) || istDay();
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(date) || date > istDay()) throw new HttpError(400, 'Choose today or an earlier date.');
+  if (!(rate >= 1000 && rate <= 100000)) throw new HttpError(400, 'Enter the 22 karat rate in rupees per gram (e.g. 14700).');
+  await saveRate(instOf(req.user), date, Math.round(rate * 100) / 100, 'manual', req.user.id);
+  res.json(await rateInfo(instOf(req.user), await getSettings(instOf(req.user)), false));
+}));
+app.post('/api/goldrate/fetch', auth('ho'), wrap(async (req, res) => {
+  const s = await getSettings(instOf(req.user));
+  const doc = await fetchFeedRate(instOf(req.user), s, req.user.id);
+  res.json({ fetched: doc.rate22, ...(await rateInfo(instOf(req.user), s, false)) });
+}));
+app.get('/api/loans', auth('glo', 'ho', 'region'), wrap(async (req, res) => {
+  res.json((await GoldLoan.find(await loanFilter(req.user)).sort({ createdAt: -1 }).limit(2000).lean()).map(loanOut));
+}));
+app.get('/api/loans/quote/:bookingId', auth('glo'), wrap(async (req, res) => {
+  const s = await deskSettings(req.user);
+  const b = await Booking.findOne({ bookingId: req.params.bookingId, branchCode: req.user.branchCode });
+  if (!b) throw new HttpError(404, 'Booking not found.');
+  if (b.status !== 'valued') throw new HttpError(400, 'A loan can be made only on a valued case that is not yet closed.');
+  const q = await loanQuote(b, s);
+  const terms = { interestPct: s.glInterestPct, tenureMonths: s.glTenureMonths, penalPct: s.glPenalPct, processingFeePct: s.glProcessingFeePct, noticeDays: s.glNoticeDays,
+    ltv: [[s.ltvUpTo1, s.ltvPct1], [s.ltvUpTo2, s.ltvPct2], [null, s.ltvPct3]], loanNoMode: s.loanNoMode, loanNoPrefix: s.loanNoPrefix };
+  res.json({ ...q, terms, eligible: maxLoan(q.securityValue, s, 'bullet', s.glInterestPct, s.glTenureMonths), purposes: LOAN_PURPOSES, kycTypes: KYC_TYPES,
+    booking: { bookingId: b.bookingId, refId: b.refId, lan: b.lan, customerName: b.customerName, valuerSysId: b.valuerSysId, valuedAt: b.valuedAt, loanId: b.loanId } });
+}));
+app.get('/api/loans/:id', auth('glo', 'ho', 'region'), wrap(async (req, res) => res.json(loanOut(await loadLoan(req)))));
+// GLO creates a draft loan from a valued case; the borrower gets an OTP to accept the terms
+app.post('/api/loans', auth('glo'), wrap(async (req, res) => {
+  const s = await deskSettings(req.user);
+  const b = await Booking.findOne({ bookingId: req.body.bookingId, branchCode: req.user.branchCode });
+  if (!b) throw new HttpError(404, 'Booking not found.');
+  if (b.status !== 'valued') throw new HttpError(400, 'A loan can be made only on a valued case that is not yet closed.');
+  if (b.loanId && (await GoldLoan.findOne({ loanId: b.loanId, status: { $ne: 'cancelled' } }))) throw new HttpError(400, `This case already has a gold loan (${b.loanId}).`);
+  const [branch, glo, valuer, inst] = await Promise.all([Branch.findOne({ branchCode: b.branchCode }), GloUser.findOne({ employeeId: req.user.id }), Valuer.findOne({ sysId: b.valuerSysId }), institutionOf(b.instId)]);
+  const agency = b.agencyId ? await Agency.findOne({ agencyId: b.agencyId }) : null;
+  let loan = {
+    loanId: await nextId(GoldLoan, 'loanId', 'GLN', 5), instId: b.instId, bankName: inst ? inst.name : (branch && branch.bankName), branchCode: b.branchCode,
+    branchName: branch ? branch.branchName : b.branchCode, branchAddress: branch ? (branch.address || [branch.locality, branch.city].filter(Boolean).join(', ')) : '', gloId: req.user.id, gloName: glo ? glo.fullName : req.user.name,
+    bookingId: b.bookingId, refId: b.refId, valuerSysId: b.valuerSysId, valuerName: valuer ? valuer.name : b.valuerSysId, agencyName: agency ? agency.agencyName : 'Independent valuer', valuedAt: b.valuedAt, status: 'draft'
+  };
+  await buildLoan(loan, b, s, req.body);
+  const otp = newOtp(loan);
+  loan = await GoldLoan.create(loan);
+  b.loanId = loan.loanId; if (!b.customerName) b.customerName = loan.borrower.name; await b.save();
+  res.status(201).json(otpOut(loanOut(loan), otp));
+}));
+app.put('/api/loans/:id', auth('glo'), wrap(async (req, res) => {
+  const s = await deskSettings(req.user);
+  const loan = await loadLoan(req);
+  if (loan.status !== 'draft') throw new HttpError(400, 'Only a draft loan can be changed.');
+  const b = await Booking.findOne({ bookingId: loan.bookingId });
+  await buildLoan(loan, b, s, req.body);
+  const otp = newOtp(loan); loan.otpVerifiedAt = undefined;
+  await loan.save();
+  res.json(otpOut(loanOut(loan), otp));
+}));
+app.post('/api/loans/:id/otp', auth('glo'), wrap(async (req, res) => {
+  const loan = await loadLoan(req);
+  if (loan.status !== 'draft') throw new HttpError(400, 'This loan is no longer a draft.');
+  const otp = newOtp(loan); await loan.save();
+  res.json(otpOut(loanOut(loan), otp));
+}));
+// Borrower's OTP accepted: the loan is sanctioned, the loan number assigned, and the valuation case closed as disbursed
+app.post('/api/loans/:id/sanction', auth('glo'), wrap(async (req, res) => {
+  const s = await deskSettings(req.user);
+  const loan = await loadLoan(req);
+  if (loan.status !== 'draft') throw new HttpError(400, 'This loan is no longer a draft.');
+  if (!loan.otpHash || !loan.otpExpiresAt || new Date(loan.otpExpiresAt) < new Date()) throw new HttpError(400, 'The OTP has expired. Send a new one.');
+  if (loan.otpAttempts >= 5) throw new HttpError(400, 'Too many wrong OTPs. Send a new one.');
+  const otp = String(req.body.otp || '').replace(/\D/g, '');
+  const hash = crypto.createHash('sha256').update(`${TOKEN_SECRET}:${loan.loanId}:${otp}`).digest('hex');
+  if (hash !== loan.otpHash) { loan.otpAttempts += 1; await loan.save(); throw new HttpError(400, `Wrong OTP. ${5 - loan.otpAttempts} tries left.`); }
+  const b = await Booking.findOne({ bookingId: loan.bookingId });
+  if (!b || b.status !== 'valued') throw new HttpError(400, 'The valuation case is no longer open, so this loan cannot be sanctioned.');
+  if (!loan.loanNo) { if (s.loanNoMode === 'manual') throw new HttpError(400, 'Enter the loan number first (Edit).'); loan.loanNo = await nextLoanNo(s, loan.instId); }
+  await checkLoanNo(loan.loanNo, loan.instId, loan.loanId);
+  const now = new Date();
+  Object.assign(loan, { status: 'sanctioned', otpVerifiedAt: now, sanctionedAt: now, dueDate: addMonths(now, loan.tenureMonths), otpHash: undefined });
+  await loan.save();
+  await closeBooking(b, req.user, { outcome: 'disbursed', lan: loan.loanNo, loanAmount: loan.amount, customerName: loan.borrower.name });
+  await notify([hoKey(req.user)], 'closed', 'Gold loan sanctioned', `${req.user.name} sanctioned gold loan ${loan.loanNo} for ${inr(loan.amount)} at ${loan.branchName} (packet ${loan.packetNo}).`, b.bookingId);
+  res.json(loanOut(loan));
+}));
+app.post('/api/loans/:id/cancel', auth('glo'), wrap(async (req, res) => {
+  const loan = await loadLoan(req);
+  if (loan.status !== 'draft') throw new HttpError(400, 'Only a draft loan can be cancelled.');
+  Object.assign(loan, { status: 'cancelled', cancelledAt: new Date(), cancelReason: str(req.body.reason).slice(0, 200) || undefined, otpHash: undefined });
+  await loan.save();
+  await Booking.updateOne({ bookingId: loan.bookingId, loanId: loan.loanId }, { $unset: { loanId: 1 } });
+  res.json(loanOut(loan));
+}));
+function addMonths(d, n) { const x = new Date(d); const day = x.getDate(); x.setMonth(x.getMonth() + n); if (x.getDate() < day) x.setDate(0); return x; }
+// Demo: 45 days of 22 karat rates so the loan desk works out of the box (marked "demo"; HO replaces them with real rates)
+async function seedGoldRates(instId) {
+  if (await GoldRate.findOne({ instId })) return;
+  const docs = [];
+  for (let i = 44; i >= 1; i--) { const date = istDay(new Date(Date.now() - i * 86400000)); docs.push({ key: `${instId}:${date}`, instId, date, rate22: Math.round(14600 + 180 * Math.sin(i / 6) + (44 - i) * 4), source: 'demo', setBy: 'demo' }); }
+  await GoldRate.insertMany(docs);
+}
+
 // ---------- Notifications (popups) ----------
 app.get('/api/events', auth(), wrap(async (req, res) => {
   const u = req.user;
@@ -1323,7 +1739,7 @@ async function linkDemoShared(instId) {
 }
 
 async function seedDemo() {
-  await Promise.all([Institution, Branch, GloUser, Agency, Valuer, HoUser, RegionUser, Booking, EventLog, Settings, AuctionBatch].map(m => m.deleteMany({})));
+  await Promise.all([Institution, Branch, GloUser, Agency, Valuer, HoUser, RegionUser, Booking, EventLog, Settings, AuctionBatch, GoldRate, GoldLoan].map(m => m.deleteMany({})));
   await ensureInstitutions();
   await getSettings(DEFAULT_INST);
   const pw = () => hashPassword(DEFAULT_PASSWORD);
@@ -1353,6 +1769,7 @@ async function seedDemo() {
   const sample = await addSampleCases(100, 30, DEFAULT_INST);
   let extraCases = 0;
   for (const instId of Object.keys(EXTRA_DEMO)) extraCases += (await seedExtraInstitution(instId)).created;
+  for (const inst of await Institution.find()) await seedGoldRates(inst.instId);
   return { branches: 5, glos: glos.length, agencies: AGENCIES.length, valuers: valuers.length, sampleCases: sample.created, otherInstitutions: Object.keys(EXTRA_DEMO).length, otherSampleCases: extraCases, password: DEFAULT_PASSWORD };
 }
 
@@ -1496,6 +1913,8 @@ async function upgradeData() {
   for (const instId of Object.keys(EXTRA_DEMO)) if (!(await Branch.countDocuments({ instId }))) console.log(`Seeding demo ${instId}:`, await seedExtraInstitution(instId));
   if (!(await Institution.findOne({ instId: DEFAULT_INST, sharedDemoDone: true }))) { for (const instId of Object.keys(DEMO_SHARED)) await linkDemoShared(instId); await Institution.updateOne({ instId: DEFAULT_INST }, { sharedDemoDone: true }); }
   await getSettings();
+  // v12: gold loan desk. Settings get loanDeskOn (co-op banks on); demo rate history if an institution has none.
+  for (const inst of await Institution.find()) { await getSettings(inst.instId); await seedGoldRates(inst.instId); }
   await Branch.updateMany({ $or: [{ bankName: 'BMV Demo Bank' }, { bankName: { $exists: false } }, { bankName: null }] }, { bankName: DEMO_BANK });
   await Valuer.updateMany({ approval: { $exists: false } }, { approval: 'approved' });
   await Valuer.updateMany({ active: { $exists: false } }, { active: true });
