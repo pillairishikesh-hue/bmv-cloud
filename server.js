@@ -176,6 +176,7 @@ const valuerSchema = new mongoose.Schema({
   facePhoto: String,
   faceDescriptor: [Number],
   lastLat: Number, lastLng: Number, lastLocAt: Date,
+  pushTokens: { type: [String], default: [] }, // v17: Firebase addresses of the valuer's phones running the app
   passwordHash: String
 }, { collection: 'Valuer' });
 const Valuer = mongoose.model('Valuer', valuerSchema);
@@ -402,9 +403,56 @@ function km(lat1, lon1, lat2, lon2) {
   return R * 2 * Math.atan2(Math.sqrt(a), Math.sqrt(1 - a));
 }
 async function notify(audience, type, title, message, bookingId) {
-  await EventLog.create({ audience: [...new Set(audience.filter(Boolean))], type, title, message, bookingId });
+  const aud = [...new Set(audience.filter(Boolean))];
+  await EventLog.create({ audience: aud, type, title, message, bookingId });
+  const valuers = aud.filter(a => a.startsWith('valuer:')).map(a => a.slice(7));
+  if (valuers.length && fcm.cfg) pushToValuers(valuers, type, title, message, bookingId).catch(e => console.error('Push failed:', e.message));
 }
-const HEAVY = ['passwordHash', 'facePhoto', 'faceDescriptor', 'kycDoc', 'authorityLetter', 'agreementDoc'];
+
+// ---------- v17: push alerts to the valuer Android app (Firebase Cloud Messaging, HTTP v1) ----------
+// Set FIREBASE_SERVICE_ACCOUNT on Render to the Firebase service-account JSON. Without it, nothing is sent.
+const fcm = { cfg: null, token: null, exp: 0 };
+try {
+  if (process.env.FIREBASE_SERVICE_ACCOUNT) {
+    const c = JSON.parse(process.env.FIREBASE_SERVICE_ACCOUNT);
+    if (c.project_id && c.client_email && c.private_key) fcm.cfg = c; else console.error('FIREBASE_SERVICE_ACCOUNT is missing project_id, client_email or private_key');
+  }
+} catch (e) { console.error('FIREBASE_SERVICE_ACCOUNT is not valid JSON'); }
+async function fcmAccessToken() {
+  if (fcm.token && fcm.exp > Date.now() + 60000) return fcm.token;
+  const now = Math.floor(Date.now() / 1000), b64 = o => Buffer.from(JSON.stringify(o)).toString('base64url');
+  const unsigned = b64({ alg: 'RS256', typ: 'JWT' }) + '.' + b64({ iss: fcm.cfg.client_email, scope: 'https://www.googleapis.com/auth/firebase.messaging', aud: 'https://oauth2.googleapis.com/token', iat: now, exp: now + 3600 });
+  const sig = crypto.createSign('RSA-SHA256').update(unsigned).sign(fcm.cfg.private_key).toString('base64url');
+  const r = await fetch('https://oauth2.googleapis.com/token', { method: 'POST', headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+    body: new URLSearchParams({ grant_type: 'urn:ietf:params:oauth:grant-type:jwt-bearer', assertion: unsigned + '.' + sig }) });
+  const j = await r.json().catch(() => ({}));
+  if (!r.ok) throw new Error('Firebase sign-in failed: ' + (j.error_description || j.error || r.status));
+  fcm.token = j.access_token; fcm.exp = Date.now() + (j.expires_in || 3600) * 1000;
+  return fcm.token;
+}
+const URGENT_PUSH = ['requested', 'cancelled', 'late'];
+async function pushToValuers(sysIds, type, title, message, bookingId) {
+  const vs = await Valuer.find({ sysId: { $in: sysIds } }).select('sysId pushTokens').lean();
+  const targets = vs.flatMap(v => (v.pushTokens || []).map(t => ({ sysId: v.sysId, t })));
+  if (!targets.length) return;
+  const at = await fcmAccessToken(), url = `https://fcm.googleapis.com/v1/projects/${fcm.cfg.project_id}/messages:send`;
+  const urgent = URGENT_PUSH.includes(type);
+  await Promise.all(targets.map(async ({ sysId, t }) => {
+    const r = await fetch(url, { method: 'POST', headers: { Authorization: 'Bearer ' + at, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ message: { token: t, notification: { title, body: message }, data: { type, bookingId: bookingId || '' },
+        android: { priority: urgent ? 'HIGH' : 'NORMAL', ttl: urgent ? '300s' : '3600s', notification: { channel_id: urgent ? 'requests' : 'updates', sound: 'default', tag: bookingId || type } } } }) });
+    if (r.status === 404 || r.status === 400) { // the app was removed or the address expired
+      const j = await r.json().catch(() => ({}));
+      const code = JSON.stringify(j);
+      if (/UNREGISTERED|registration-token-not-registered|INVALID_ARGUMENT/.test(code)) await removePushToken(sysId, t);
+    }
+  }));
+}
+async function removePushToken(sysId, t) {
+  const v = await Valuer.findOne({ sysId }).select('pushTokens').lean();
+  if (v && (v.pushTokens || []).includes(t)) await Valuer.updateOne({ sysId }, { $set: { pushTokens: v.pushTokens.filter(x => x !== t) } });
+}
+const HEAVY = ['passwordHash', 'facePhoto', 'faceDescriptor', 'kycDoc', 'authorityLetter', 'agreementDoc', 'pushTokens'];
 const strip = doc => {
   const o = doc.toObject ? doc.toObject() : { ...doc };
   o.hasFace = !!(o.faceDescriptor && o.faceDescriptor.length);
@@ -566,6 +614,19 @@ async function candidatesFor(branch) {
 }
 
 // ---------- Auth ----------
+// v17: what the valuer app needs to know: whether push alerts are on, and the latest app version (from the GitHub release)
+const APP_REPO = process.env.APP_REPO || 'pillairishikesh-hue/bmv-cloud';
+const appRelease = { at: 0, version: null };
+app.get('/api/app/config', wrap(async (req, res) => {
+  if (Date.now() - appRelease.at > 15 * 60 * 1000) {
+    appRelease.at = Date.now();
+    try {
+      const r = await fetch(`https://api.github.com/repos/${APP_REPO}/releases/tags/valuer-app`, { headers: { Accept: 'application/vnd.github+json', 'User-Agent': 'bookmyvaluer' }, signal: AbortSignal.timeout(5000) });
+      if (r.ok) { const j = await r.json(); const m = /(\d+\.\d+\.\d+)/.exec(j.name || ''); if (m) appRelease.version = m[1]; }
+    } catch (e) { /* keep the last known version */ }
+  }
+  res.json({ push: !!fcm.cfg, latestVersion: appRelease.version, apkUrl: `https://github.com/${APP_REPO}/releases/download/valuer-app/bmv-valuer.apk` });
+}));
 app.post('/api/login', wrap(async (req, res) => {
   const { role, id, password } = req.body;
   const uid = String(id || '').trim();
@@ -1250,6 +1311,21 @@ app.get('/api/bookings/:id/track', auth(), wrap(async (req, res) => {
   res.json({ status: b.status, valuer: { name: v.name, sysId: v.sysId, ...pos }, start: { lat: b.startLat, lng: b.startLng },
     branch: { name: branch.branchName, lat: bLat, lng: bLng, radiusM: Number(branch.geofenceRadiusThreshold) || 50 },
     distanceM: distM, insideGeofence: distM <= Math.max(Number(branch.geofenceRadiusThreshold) || 50, 100), remainingMins, overdueMins, trackingMode: b.trackingMode });
+}));
+// v17: the valuer app registers the phone for push alerts (one phone per login; a phone moves to whoever logs in on it)
+app.post('/api/valuers/me/push', auth('valuer'), wrap(async (req, res) => {
+  const t = String(req.body.token || '').trim();
+  if (t.length < 20 || t.length > 4096) throw new HttpError(400, 'Not a valid push address.');
+  const others = await Valuer.find({ pushTokens: t, sysId: { $ne: req.user.id } }).select('sysId').lean();
+  for (const o of others) await removePushToken(o.sysId, t);
+  const v = await Valuer.findOne({ sysId: req.user.id }).select('pushTokens').lean();
+  const list = [t, ...((v && v.pushTokens) || []).filter(x => x !== t)].slice(0, 3);
+  await Valuer.updateOne({ sysId: req.user.id }, { $set: { pushTokens: list } });
+  res.json({ ok: true, push: !!fcm.cfg });
+}));
+app.post('/api/valuers/me/push/remove', auth('valuer'), wrap(async (req, res) => {
+  await removePushToken(req.user.id, String(req.body.token || ''));
+  res.json({ ok: true });
 }));
 app.post('/api/valuers/me/location', auth('valuer'), wrap(async (req, res) => {
   const lat = Number(req.body.lat), lng = Number(req.body.lng);
