@@ -1,0 +1,11 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 108 108">
+  <!-- BMV Valuer: a gold coin with a check mark. Kept inside the central 66 x 66 safe zone of an adaptive icon. -->
+  <defs>
+    <linearGradient id="g" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#fde68a"/><stop offset="0.55" stop-color="#f59e0b"/><stop offset="1" stop-color="#b45309"/>
+    </linearGradient>
+  </defs>
+  <circle cx="54" cy="54" r="30" fill="url(#g)"/>
+  <circle cx="54" cy="54" r="24.5" fill="none" stroke="#78350f" stroke-opacity="0.45" stroke-width="2"/>
+  <path d="M41.5 55 L50.5 64 L67.5 45" fill="none" stroke="#0f172a" stroke-width="7" stroke-linecap="round" stroke-linejoin="round"/>
+</svg>
