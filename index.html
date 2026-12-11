@@ -70,7 +70,7 @@
   <div class="card w-full max-w-md p-6 space-y-5">
     <div class="flex items-center gap-2">
       <span class="p-2 bg-blue-500/10 rounded-lg border border-blue-500/30 text-blue-400"><i data-lucide="shield-check" class="w-5 h-5"></i></span>
-      <div><h1 class="text-lg font-bold">BookMyValuer</h1><p class="text-xs text-slate-400">Gold loan valuer booking platform</p></div>
+      <div><h1 class="text-lg font-bold">BookMyValuer</h1><p id="login-sub" class="text-xs text-slate-400">Gold loan valuer booking platform</p></div>
     </div>
     <div>
       <span class="lbl">Log in as</span>
@@ -82,7 +82,8 @@
       <p id="login-err" class="text-xs text-red-400 hidden"></p>
       <button class="btn w-full bg-blue-600 hover:bg-blue-700 py-2.5 text-sm">Log in</button>
     </form>
-    <details class="text-xs text-slate-400 border-t border-slate-800 pt-3">
+    <a id="get-app" href="https://github.com/pillairishikesh-hue/bmv-cloud/releases/download/valuer-app/bmv-valuer.apk" class="flex items-center gap-2 text-xs text-emerald-300 border border-emerald-500/30 bg-emerald-500/5 rounded-lg px-3 py-2"><i data-lucide="smartphone" class="w-4 h-4"></i><span><b>Valuers:</b> get the Android app (APK) for request alerts and live location with the screen off.</span></a>
+    <details id="demo-accounts" class="text-xs text-slate-400 border-t border-slate-800 pt-3">
       <summary class="cursor-pointer">Demo accounts (password: demo123)</summary>
       <div class="mt-2 space-y-1 font-mono text-[11px]">
         <div class="text-slate-300 font-sans">Aurum Bank (bank)</div>
@@ -115,6 +116,7 @@
       <button id="logout-btn" class="btn bg-slate-800 hover:bg-slate-700 flex items-center gap-1" aria-label="Log out"><i data-lucide="log-out" class="w-3.5 h-3.5"></i><span class="hide-phone">Log out</span></button>
     </div>
   </header>
+  <div id="app-update" class="hidden mx-4 mt-3 flex items-center gap-2 text-xs rounded-lg border border-amber-500/40 bg-amber-500/10 text-amber-100 p-2"></div>
   <main id="view" class="p-4 md:p-6 max-w-7xl mx-auto"></main>
 </div>
 
@@ -161,6 +163,47 @@ const OUTCOME = { closed_disbursed: 'Disbursed', closed_not_interested: 'Not int
 const KYC_TYPES = ['Aadhaar', 'PAN', 'Voter ID', 'Driving licence', 'Passport'];
 
 let session = null, token = null, currentTab = null, lastEventAt = null, pollTimer = null, loginRole = 'glo';
+// ---------- v17: running inside the BMV Valuer Android app ----------
+// The app loads this page with ?app=valuer (&push=1 when built with Firebase, &v=<app version>). Native features are
+// reached through the Capacitor bridge the app injects (window.Capacitor).
+const APP_Q = new URLSearchParams(location.search);
+const CAP = window.Capacitor && window.Capacitor.isNativePlatform && window.Capacitor.isNativePlatform() ? window.Capacitor : null;
+const IN_APP = !!CAP || APP_Q.get('app') === 'valuer';
+const APP_VERSION = APP_Q.get('v') || '';
+const store = IN_APP ? localStorage : sessionStorage; // the app keeps the valuer logged in; a browser tab keeps its own login
+if (IN_APP) loginRole = 'valuer';
+const native = (plugin, method, opts = {}) => CAP ? CAP.nativePromise(plugin, method, opts) : Promise.reject(new Error('Not in the app'));
+const verNewer = (a, b) => { const x = String(a).split('.').map(Number), y = String(b).split('.').map(Number); for (let i = 0; i < 3; i++) { if ((x[i] || 0) !== (y[i] || 0)) return (x[i] || 0) > (y[i] || 0); } return false; };
+let appSetupDone = false, pushToken = null;
+async function appSetup() {
+  if (!CAP || appSetupDone || !session || session.role !== 'valuer') return;
+  appSetupDone = true;
+  let cfg = {};
+  try { cfg = await api('/app/config'); } catch (e) {}
+  if (cfg.latestVersion && APP_VERSION && verNewer(cfg.latestVersion, APP_VERSION)) {
+    $('app-update').innerHTML = `<i data-lucide="download" class="w-4 h-4 shrink-0"></i><span class="flex-1">A new version of the app (${esc(cfg.latestVersion)}) is available.</span><a class="btn bg-amber-500 hover:bg-amber-600 text-slate-950" href="${esc(cfg.apkUrl)}" target="_blank" rel="noopener">Download</a>`;
+    $('app-update').classList.remove('hidden'); window.lucide && lucide.createIcons();
+  }
+  try {
+    await native('PushNotifications', 'requestPermissions'); // Android 13+: needed for request alerts and the location notice
+    await native('PushNotifications', 'createChannel', { id: 'requests', name: 'New requests', description: 'Valuation requests and changes to them', importance: 5, visibility: 1, sound: 'default', vibration: true, lights: true });
+    await native('PushNotifications', 'createChannel', { id: 'updates', name: 'Updates', description: 'Check-ins, closures and ratings', importance: 3, visibility: 1 });
+  } catch (e) {}
+  if (APP_Q.get('push') === '1' && cfg.push) {
+    CAP.addListener('PushNotifications', 'registration', async t => {
+      pushToken = t.value;
+      try { await api('/valuers/me/push', { method: 'POST', body: { token: t.value } }); } catch (e) {}
+    });
+    CAP.addListener('PushNotifications', 'pushNotificationReceived', () => refresh());
+    CAP.addListener('PushNotifications', 'pushNotificationActionPerformed', () => { if (session) { showTab('requests'); } });
+    try { await native('PushNotifications', 'register'); } catch (e) {}
+  }
+}
+async function appLogout() {
+  if (!CAP) return;
+  if (pushToken) { try { await api('/valuers/me/push/remove', { method: 'POST', body: { token: pushToken } }); } catch (e) {} }
+  appSetupDone = false; pushToken = null;
+}
 const cache = {};
 
 // ---------- utils ----------
@@ -252,7 +295,26 @@ function trackBooking(bookingId, mapId, infoId) {
   tick(); trackTimers.push(setInterval(tick, 2500));
 }
 let gpsWatch = null;
+// In the app, location comes from a native foreground service so it keeps flowing with the screen off, and is sent
+// with native HTTP (the WebView's own requests are slowed after a few minutes in the background).
+function sendLocationNative(lat, lng) {
+  return native('CapacitorHttp', 'request', { url: location.origin + API + '/valuers/me/location', method: 'POST', headers: { 'Content-Type': 'application/json', Authorization: 'Bearer ' + token }, data: { lat, lng } }).catch(() => {});
+}
 function shareGps(on) {
+  if (CAP) {
+    if (on && gpsWatch == null) {
+      gpsWatch = 'starting';
+      gpsWatch = CAP.nativeCallback('BackgroundGeolocation', 'addWatcher', { backgroundTitle: 'Sharing your location with the branch', backgroundMessage: 'Until you check in. Open BMV Valuer to stop.', requestPermissions: true, stale: false, distanceFilter: 25 }, (loc, err) => {
+        if (err) {
+          if (err.code === 'NOT_AUTHORIZED') toast('Location needed', 'Allow location for BMV Valuer ("Allow all the time" or "While using the app") so the branch can see you arrive.', 'rejected');
+          return;
+        }
+        if (loc && token) sendLocationNative(loc.latitude, loc.longitude);
+      });
+    }
+    if (!on && gpsWatch != null) { const id = gpsWatch; gpsWatch = null; if (id !== 'starting') native('BackgroundGeolocation', 'removeWatcher', { id }).catch(() => {}); }
+    return;
+  }
   if (on && gpsWatch == null && navigator.geolocation) {
     gpsWatch = navigator.geolocation.watchPosition(p => api('/valuers/me/location', { method: 'POST', body: { lat: p.coords.latitude, lng: p.coords.longitude } }).catch(() => {}),
       () => toast('Location blocked', 'Allow location access in your browser to share live GPS.', 'rejected'), { enableHighAccuracy: true, maximumAge: 5000 });
@@ -438,13 +500,14 @@ $('login-form').onsubmit = async e => {
   try {
     const r = await api('/login', { method: 'POST', body: { role: loginRole, id: $('login-id').value, password: $('login-pw').value } });
     token = r.token; session = r.user;
-    try { sessionStorage.setItem('bmv_session', JSON.stringify(r)); } catch (e) {}
+    try { store.setItem('bmv_session', JSON.stringify(r)); } catch (e) {}
     startApp();
   } catch (err) { $('login-err').textContent = err.message; $('login-err').classList.remove('hidden'); }
 };
-function logout() {
-  token = null; session = null; clearInterval(pollTimer); cleanupMaps(); shareGps(false);
-  try { sessionStorage.removeItem('bmv_session'); } catch (e) {}
+async function logout() {
+  shareGps(false); await appLogout();
+  token = null; session = null; clearInterval(pollTimer); cleanupMaps();
+  try { store.removeItem('bmv_session'); } catch (e) {}
   $('app').classList.add('hidden'); $('login-screen').classList.remove('hidden');
   $('login-pw').value = '';
 }
@@ -462,6 +525,7 @@ const TABS = {
 const NO_AUTO_REFRESH = new Set(['onboarding', 'team']); // forms live here; don't wipe them when a popup arrives
 function startApp() {
   $('login-screen').classList.add('hidden'); $('app').classList.remove('hidden');
+  setTimeout(appSetup, 500);
   $('role-badge').className = 'pill ' + ROLE_STYLE[session.role];
   $('role-badge').textContent = ROLES[session.role][0];
   $('who-name').textContent = session.name;
@@ -969,7 +1033,7 @@ async function viewValuerRequests() {
     <div class="grid grid-cols-2 gap-x-3 gap-y-3 text-xs"><div><div class="lbl">Lender</div><div class="font-semibold">${esc(b.bankName || '—')}</div></div><div><div class="lbl">GLO</div><div class="font-semibold">${esc(b.gloName || b.gloId)}</div></div>
       <div><div class="lbl">LAN · Ref ID</div><div class="font-mono">${esc(b.lan || '—')}</div><div class="font-mono text-[10px] text-slate-500">${esc(b.refId || '—')}</div></div><div><div class="lbl">Distance</div>${b.distanceKm ?? '—'} km</div></div>
     ${b.status === 'requested' ? `<div class="grid grid-cols-2 gap-2"><div><label class="lbl" for="eta-${esc(b.bookingId)}">ETA (min)</label><input id="eta-${esc(b.bookingId)}" data-keep type="number" min="1" class="inp" value="${Math.max(5, Math.round((b.distanceKm || 1) * 4))}"></div>
-        <div><label class="lbl" for="trk-${esc(b.bookingId)}">Location sharing</label><select id="trk-${esc(b.bookingId)}" data-keep class="inp"><option value="simulated">Demo drive (60 s)</option><option value="gps">My phone's GPS</option></select></div></div>
+        <div><label class="lbl" for="trk-${esc(b.bookingId)}">Location sharing</label><select id="trk-${esc(b.bookingId)}" data-keep class="inp"><option value="simulated">Demo drive (60 s)</option><option value="gps" ${IN_APP ? 'selected' : ''}>My phone's GPS</option></select></div></div>
         <div class="flex gap-2"><button class="btn flex-1 bg-emerald-600 hover:bg-emerald-700 py-2.5" onclick="acceptReq('${esc(b.bookingId)}')">Accept</button><button class="btn flex-1 bg-red-600/80 hover:bg-red-600 py-2.5" onclick="rejectReq('${esc(b.bookingId)}')">${b.isOffer ? 'Pass' : 'Decline'}</button></div>`
       : b.status === 'accepted' ? `<div id="vmap-${esc(b.bookingId)}" class="h-48 rounded-lg overflow-hidden"></div><div id="vinfo-${esc(b.bookingId)}" class="text-xs text-slate-300">Loading location…</div>
         <button class="btn w-full bg-purple-600 hover:bg-purple-700 py-2.5 flex items-center justify-center gap-2" onclick="checkinReq('${esc(b.bookingId)}')"><i data-lucide="scan-face" class="w-4 h-4"></i> Check in with face verification</button>
@@ -1863,7 +1927,7 @@ async function viewOnboarding() {
   const inf = $('inst-form');
   if (inf) inf.onsubmit = async e => { e.preventDefault(); const err = inf.querySelector('.form-err'); err.classList.add('hidden');
     try { const fd = new FormData(inf); const r = await api('/institution', { method: 'PUT', body: { name: fd.get('name'), category: fd.get('category') } });
-      Object.assign(session, { instName: r.name, category: r.category }); try { const saved = JSON.parse(sessionStorage.getItem('bmv_session')); saved.user = session; sessionStorage.setItem('bmv_session', JSON.stringify(saved)); } catch (x) {}
+      Object.assign(session, { instName: r.name, category: r.category }); try { const saved = JSON.parse(store.getItem('bmv_session')); saved.user = session; store.setItem('bmv_session', JSON.stringify(saved)); } catch (x) {}
       $('who-sub').textContent = `${session.id} · ${session.instName} (${CATEGORY[session.category]})`; toast('Saved', `${r.name} is set as a ${r.categoryLabel}.`, 'completed'); showSub('settings'); } catch (ex) { err.textContent = ex.message; err.classList.remove('hidden'); } };
   const df = $('desk-form');
   if (df) df.onsubmit = async e => { e.preventDefault(); const err = df.querySelector('.form-err'); err.classList.add('hidden');
@@ -1881,7 +1945,11 @@ window.rejectValuer = id => openModal('Reject valuer', `<form class="space-y-3">
 // ---------- boot ----------
 renderRolePicker();
 icons();
-try { const saved = JSON.parse(sessionStorage.getItem('bmv_session') || 'null'); if (saved) { token = saved.token; session = saved.user; startApp(); } } catch (e) {}
+if (IN_APP) { // the app is for valuers only
+  $('role-picker').parentElement.classList.add('hidden'); $('demo-accounts').classList.add('hidden'); $('get-app').classList.add('hidden');
+  $('login-sub').textContent = 'Valuer app';
+}
+try { const saved = JSON.parse(store.getItem('bmv_session') || 'null'); if (saved && (!IN_APP || (saved.user && saved.user.role === 'valuer'))) { token = saved.token; session = saved.user; startApp(); } } catch (e) {}
 }
 </script>
 </body>
