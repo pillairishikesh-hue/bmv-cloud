@@ -1,0 +1,77 @@
+# Builds the BMV Valuer Android app (APK) and publishes it at
+# https://github.com/<owner>/<repo>/releases/download/valuer-app/bmv-valuer.apk
+# Runs when anything in valuer-app/ changes, or by hand from the Actions tab ("Run workflow").
+# Optional repository secrets (Settings > Secrets and variables > Actions):
+#   ANDROID_KEYSTORE_BASE64, ANDROID_KEYSTORE_PASSWORD  release signing key (without them a test build is signed with a saved debug key)
+#   GOOGLE_SERVICES_JSON                                 google-services.json from Firebase (without it, push alerts are off)
+name: Valuer Android app
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths: ['valuer-app/**', '.github/workflows/valuer-app.yml']
+permissions:
+  contents: write
+concurrency:
+  group: valuer-app
+  cancel-in-progress: true
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    defaults:
+      run:
+        working-directory: valuer-app
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: valuer-app/package-lock.json
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 21
+      - uses: actions/cache@v4
+        with:
+          path: ~/.android/debug.keystore
+          key: bmv-debug-keystore-v1
+      - name: Install
+        run: npm ci
+      - name: Make the Android project
+        env:
+          APP_BUILD: ${{ github.run_number }}
+          GOOGLE_SERVICES_JSON: ${{ secrets.GOOGLE_SERVICES_JSON }}
+        run: node scripts/prepare-android.mjs
+      - name: Build the APK
+        env:
+          KEYSTORE_B64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          BMV_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+        run: |
+          cd android
+          chmod +x gradlew
+          if [ -n "$KEYSTORE_B64" ] && [ -n "$BMV_KEYSTORE_PASSWORD" ]; then
+            echo "$KEYSTORE_B64" | base64 -d > "$RUNNER_TEMP/bmv.jks"
+            export BMV_KEYSTORE="$RUNNER_TEMP/bmv.jks"
+            ./gradlew --no-daemon assembleRelease
+            cp app/build/outputs/apk/release/app-release.apk ../bmv-valuer.apk
+            echo "APP_SIGNING=release" >> "$GITHUB_ENV"
+          else
+            ./gradlew --no-daemon assembleDebug
+            cp app/build/outputs/apk/debug/app-debug.apk ../bmv-valuer.apk
+            echo "APP_SIGNING=test (debug key)" >> "$GITHUB_ENV"
+          fi
+          ls -l ../bmv-valuer.apk
+      - uses: actions/upload-artifact@v4
+        with:
+          name: bmv-valuer-${{ env.APP_VERSION }}
+          path: valuer-app/bmv-valuer.apk
+      - name: Publish the download link
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release delete valuer-app --yes --cleanup-tag || true
+          gh release create valuer-app bmv-valuer.apk --target "$GITHUB_SHA" --latest=false \
+            --title "BMV Valuer app $APP_VERSION" \
+            --notes "Android app for valuers. Version $APP_VERSION, signing: $APP_SIGNING, push alerts: $APP_PUSH. Download bmv-valuer.apk below and open it on the phone."
