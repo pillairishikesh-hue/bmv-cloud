@@ -1,0 +1,20 @@
+{
+  "appId": "in.bookmyvaluer.valuer",
+  "appName": "BMV Valuer",
+  "webDir": "www",
+  "server": {
+    "url": "https://bmv-cloud.onrender.com/?app=valuer",
+    "errorPath": "offline.html",
+    "allowNavigation": [
+      "bmv-cloud.onrender.com"
+    ]
+  },
+  "android": {
+    "allowMixedContent": false
+  },
+  "plugins": {
+    "PushNotifications": {
+      "presentationOptions": []
+    }
+  }
+}
